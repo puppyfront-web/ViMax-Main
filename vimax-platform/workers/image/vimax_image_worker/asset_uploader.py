@@ -13,9 +13,14 @@ from PIL import UnidentifiedImageError
 
 
 def _s3_client():
+    # Worker 是纯服务器侧流量，配置了内网 endpoint（如同 region OSS internal）
+    # 时优先走内网，免公网流量费。
     return boto3.client(
         "s3",
-        endpoint_url=os.environ.get("S3_ENDPOINT", "http://localhost:9000"),
+        endpoint_url=(
+            os.environ.get("S3_INTERNAL_ENDPOINT")
+            or os.environ.get("S3_ENDPOINT", "http://localhost:9000")
+        ),
         aws_access_key_id=os.environ.get("S3_ACCESS_KEY", "minioadmin"),
         aws_secret_access_key=os.environ.get("S3_SECRET_KEY", "minioadmin"),
         region_name=os.environ.get("S3_REGION", "us-east-1"),

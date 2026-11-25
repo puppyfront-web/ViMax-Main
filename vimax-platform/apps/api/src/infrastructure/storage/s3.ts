@@ -9,6 +9,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { config } from "../../config/env.js";
 
 let client: S3Client | null = null;
+let internalClient: S3Client | null = null;
 
 export function getS3Client(): S3Client {
   if (!client) {
@@ -23,6 +24,28 @@ export function getS3Client(): S3Client {
     });
   }
   return client;
+}
+
+/**
+ * Server-side client for traffic that never reaches the browser (head /
+ * get / delete). Presigned URLs must keep the public endpoint — SigV4 signs
+ * the host — but pure server-side I/O can take the cheaper internal route.
+ */
+export function getInternalS3Client(): S3Client {
+  const internalEndpoint = config.s3.internalEndpoint();
+  if (!internalEndpoint) return getS3Client();
+  if (!internalClient) {
+    internalClient = new S3Client({
+      endpoint: internalEndpoint,
+      region: config.s3.region(),
+      credentials: {
+        accessKeyId: config.s3.accessKey(),
+        secretAccessKey: config.s3.secretKey(),
+      },
+      forcePathStyle: config.s3.forcePathStyle(),
+    });
+  }
+  return internalClient;
 }
 
 export function getBucket(): string {
@@ -54,7 +77,7 @@ export async function createPresignedDownloadUrl(
 }
 
 export async function headObject(storageKey: string) {
-  return getS3Client().send(
+  return getInternalS3Client().send(
     new HeadObjectCommand({
       Bucket: getBucket(),
       Key: storageKey,
@@ -64,7 +87,7 @@ export async function headObject(storageKey: string) {
 
 /** Read an object's full bytes (asset analysis needs the payload in-process). */
 export async function getObjectBuffer(storageKey: string): Promise<Buffer> {
-  const response = await getS3Client().send(
+  const response = await getInternalS3Client().send(
     new GetObjectCommand({
       Bucket: getBucket(),
       Key: storageKey,
@@ -77,7 +100,7 @@ export async function getObjectBuffer(storageKey: string): Promise<Buffer> {
 
 /** Remove an object from the bucket. Missing objects are treated as deleted. */
 export async function deleteObject(storageKey: string): Promise<void> {
-  await getS3Client().send(
+  await getInternalS3Client().send(
     new DeleteObjectCommand({
       Bucket: getBucket(),
       Key: storageKey,

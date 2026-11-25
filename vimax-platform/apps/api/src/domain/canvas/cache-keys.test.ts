@@ -60,6 +60,20 @@ test("buildConcatCacheKey changes with transition", () => {
   assert.notEqual(a, b);
 });
 
+test("buildConcatCacheKey changes with voiceovers", () => {
+  const silent = buildConcatCacheKey({ clip_sha256s: ["a", "b"], transition: "cut" });
+  const voiced = buildConcatCacheKey({
+    clip_sha256s: ["a", "b"], transition: "cut",
+    voiceover_sha256s: ["v1", null],
+  });
+  const sameVoice = buildConcatCacheKey({
+    clip_sha256s: ["a", "b"], transition: "cut",
+    voiceover_sha256s: ["v1", null],
+  });
+  assert.notEqual(silent, voiced);
+  assert.equal(voiced, sameVoice);
+});
+
 test("video and concat keys live in separate namespaces", () => {
   const v = buildVideoCacheKey({
     model_id: "m", prompt: "p", first_frame_sha256: null,

@@ -37,6 +37,9 @@ class ConcatJobInput(BaseModel):
     # Per-clip subtitle text aligned with storage_keys (null = skip that clip).
     # Present only when the concat node opts into burning subtitles.
     subtitles: list[str | None] | None = None
+    # Per-clip voiceover audio storage key aligned with storage_keys (null =
+    # that clip has no voiceover). Mixed at each clip's start offset.
+    voiceover_storage_keys: list[str | None] | None = None
 
 
 class ConcatJobCallback(BaseModel):
@@ -74,6 +77,20 @@ def _probe_duration(path: Path) -> float:
     if result.returncode != 0:
         raise RuntimeError(f"ffprobe failed on {path.name}: {result.stderr}")
     return float(result.stdout.strip())
+
+
+def _has_audio_stream(path: Path) -> bool:
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-select_streams", "a",
+            "-show_entries", "stream=index",
+            "-of", "csv=p=0",
+            str(path),
+        ],
+        capture_output=True, text=True,
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def _format_srt_time(total_sec: float) -> str:
@@ -145,6 +162,71 @@ def _burn_subtitles(input_path: Path, srt_path: Path, output_path: Path) -> None
         raise RuntimeError(f"ffmpeg subtitle burn failed: {result.stderr}")
 
 
+def _build_mix_filter(
+    delays_ms: list[int],
+    has_base_audio: bool,
+    total_duration: float,
+) -> str:
+    """filter_complex graph: delay each voiceover to its clip offset, amix
+    (with the video's own audio when present) without level normalization,
+    then pad and trim to the video duration so a short voiceover never
+    truncates the output."""
+    filters: list[str] = []
+    mix_inputs = ["[0:a]"] if has_base_audio else []
+    for index, delay_ms in enumerate(delays_ms, start=1):
+        filters.append(f"[{index}:a]adelay={delay_ms}:all=1[d{index}]")
+        mix_inputs.append(f"[d{index}]")
+    filters.append(
+        "".join(mix_inputs)
+        + f"amix=inputs={len(mix_inputs)}:normalize=0"
+        + f",apad,atrim=0:{total_duration:.3f}[aout]"
+    )
+    return ";".join(filters)
+
+
+def _voiceover_offsets(
+    durations: list[float], slots: list[tuple[int, str]]
+) -> list[float]:
+    """Start time of each voiced clip on the concatenated timeline: the sum
+    of every preceding clip's duration (voiced or not)."""
+    offsets: list[float] = []
+    cursor = 0.0
+    voiced = {index for index, _ in slots}
+    for index, duration in enumerate(durations):
+        if index in voiced:
+            offsets.append(cursor)
+        cursor += duration
+    return offsets
+
+
+def _mix_voiceovers(
+    video_path: Path,
+    voiceovers: list[tuple[Path, float]],
+    output_path: Path,
+) -> None:
+    """Mix per-clip voiceovers into the video at each clip's start offset."""
+    total_duration = _probe_duration(video_path)
+    cmd = ["ffmpeg", "-y", "-i", str(video_path)]
+    for audio_path, _ in voiceovers:
+        cmd += ["-i", str(audio_path)]
+
+    delays_ms = [int(round(start_sec * 1000)) for _, start_sec in voiceovers]
+    filter_complex = _build_mix_filter(
+        delays_ms, _has_audio_stream(video_path), total_duration
+    )
+    cmd += [
+        "-filter_complex", filter_complex,
+        "-map", "0:v", "-map", "[aout]",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
+    logger.info("Mixing voiceovers: %s", " ".join(cmd))
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg voiceover mix failed: {result.stderr}")
+
+
 async def _run_concat(payload: ConcatJobPayload, redis_client) -> None:
     reporter = JobReporter(redis_client, payload.callback.event_channel, payload.job_id)
     await reporter.started()
@@ -168,13 +250,25 @@ async def _run_concat(payload: ConcatJobPayload, redis_client) -> None:
         )
 
         subtitles = payload.input.subtitles
+        voiceover_keys = payload.input.voiceover_storage_keys or []
+        voiceover_slots = [
+            (index, key) for index, key in enumerate(voiceover_keys) if key
+        ]
+        need_durations = bool(subtitles and any(t and t.strip() for t in subtitles)) or bool(
+            voiceover_slots
+        )
+
+        durations: list[float] | None = None
         output_path = workdir / f"{payload.job_id}_merged.mp4"
+        if need_durations:
+            durations = [await asyncio.to_thread(_probe_duration, p) for p in local_paths]
+
         if subtitles and any(text and text.strip() for text in subtitles):
             await reporter.progress(30, "Building subtitle track")
-            durations = [await asyncio.to_thread(_probe_duration, p) for p in local_paths]
             srt_path = workdir / "subtitles.srt"
             srt_path.write_text(
-                _build_srt(subtitles, durations), encoding="utf-8"
+                _build_srt(subtitles, durations or [0.0] * len(local_paths)),
+                encoding="utf-8",
             )
             await reporter.progress(40, "Concatenating + burning subtitles")
             burned_path = workdir / f"{payload.job_id}_subtitled.mp4"
@@ -184,6 +278,26 @@ async def _run_concat(payload: ConcatJobPayload, redis_client) -> None:
         else:
             await reporter.progress(40, "Concatenating videos with ffmpeg")
             await asyncio.to_thread(_concat_videos, local_paths, output_path)
+
+        if voiceover_slots and durations:
+            await reporter.progress(60, "Mixing voiceover audio")
+            slots = [slot for slot in voiceover_slots if slot[0] < len(durations)]
+            audio_dir = workdir / "audio"
+            audio_dir.mkdir(exist_ok=True)
+            audio_paths = download_objects(
+                [key for _, key in slots],
+                audio_dir,
+                bucket=payload.callback.upload_bucket,
+            )
+            offsets = _voiceover_offsets(durations, slots)
+            mixed_path = workdir / f"{payload.job_id}_voiced.mp4"
+            await asyncio.to_thread(
+                _mix_voiceovers,
+                output_path,
+                list(zip((Path(p) for p in audio_paths), offsets)),
+                mixed_path,
+            )
+            output_path = mixed_path
 
         await reporter.progress(80, "Uploading merged video")
 

@@ -1699,6 +1699,58 @@ async function collectUpstreamSubtitles(
   return subtitles.some(Boolean) ? subtitles : undefined;
 }
 
+/**
+ * Voiceover audio (storage key + sha256) per upstream clip asset, keyed by
+ * the clip's asset id. Clips whose source shot has no voiceoverAssetId are
+ * simply absent — the worker mixes each voiceover at its clip's start offset.
+ */
+async function collectUpstreamVoiceovers(
+  canvasId: string,
+  nodeId: string,
+): Promise<Map<string, { assetId: string; storageKey: string; sha256: string }>> {
+  const upstream = await collectUpstreamAssets(canvasId, nodeId);
+  const sourceIds = [...new Set(upstream.map((input) => input.sourceNodeId))];
+  if (sourceIds.length === 0) return new Map();
+
+  const db = getDb();
+  const shotRows = await db
+    .select({ id: canvasNodes.id, type: canvasNodes.type, data: canvasNodes.data })
+    .from(canvasNodes)
+    .where(and(eq(canvasNodes.canvasId, canvasId), inArray(canvasNodes.id, sourceIds)));
+
+  const voiceoverIds = new Set<string>();
+  const voiceoverByShot = new Map<string, string>();
+  for (const row of shotRows) {
+    if (row.type !== "shot") continue;
+    const voiceoverAssetId = (row.data as ShotNodeData).voiceoverAssetId;
+    if (voiceoverAssetId) {
+      voiceoverIds.add(voiceoverAssetId);
+      voiceoverByShot.set(row.id, voiceoverAssetId);
+    }
+  }
+  if (voiceoverIds.size === 0) return new Map();
+
+  const assetRows = await db
+    .select({ id: assets.id, storageKey: assets.storageKey, sha256: assets.sha256 })
+    .from(assets)
+    .where(inArray(assets.id, [...voiceoverIds]));
+  const assetById = new Map(assetRows.map((r) => [r.id, r]));
+
+  const result = new Map<string, { assetId: string; storageKey: string; sha256: string }>();
+  for (const input of upstream) {
+    const voiceoverAssetId = voiceoverByShot.get(input.sourceNodeId);
+    const asset = voiceoverAssetId ? assetById.get(voiceoverAssetId) : undefined;
+    if (asset) {
+      result.set(input.assetId, {
+        assetId: asset.id,
+        storageKey: asset.storageKey,
+        sha256: asset.sha256,
+      });
+    }
+  }
+  return result;
+}
+
 async function runConcatNode(
   node: typeof canvasNodes.$inferSelect,
   upstreamAssetIds: string[],
@@ -1717,6 +1769,9 @@ async function runConcatNode(
     subtitles = await collectUpstreamSubtitles(node.canvasId, node.id);
   }
 
+  // 口播音轨：上游 shot 已生成配音（voiceoverAssetId）时自动混入成片。
+  const voiceoverByAsset = await collectUpstreamVoiceovers(node.canvasId, node.id);
+
   const db = getDb();
   // Resolve every clip's storage key + sha256 in a single query.
   const clipRows = await db
@@ -1727,25 +1782,41 @@ async function runConcatNode(
   // Preserve upstream order so the concatenated sequence is deterministic.
   const storageKeys: string[] = [];
   const clipSha256s: string[] = [];
+  const voiceoverKeys: Array<string | null> = [];
+  const voiceoverSha256s: Array<string | null> = [];
+  const voiceoverAssetIds = new Set<string>();
   for (const assetId of upstreamAssetIds) {
     const row = clipById.get(assetId);
     if (row) {
       storageKeys.push(row.storageKey);
       clipSha256s.push(row.sha256);
+      const voiceover = voiceoverByAsset.get(assetId);
+      voiceoverKeys.push(voiceover?.storageKey ?? null);
+      voiceoverSha256s.push(voiceover?.sha256 ?? null);
+      if (voiceover) voiceoverAssetIds.add(voiceover.assetId);
     }
   }
 
   if (storageKeys.length < 2) {
     throw new Error("canvas.concat_needs_upstream_videos");
   }
+  const hasVoiceover = voiceoverKeys.some(Boolean);
 
   // Content-based cache: same clips, same order, same transition, same
-  // subtitles → reuse. A subtitled concat is a different output.
-  const cacheKey = buildConcatCacheKey({ clip_sha256s: clipSha256s, transition, subtitles });
+  // subtitles, same voiceovers → reuse. A voiced concat is a different output.
+  const cacheKey = buildConcatCacheKey({
+    clip_sha256s: clipSha256s,
+    transition,
+    subtitles,
+    ...(hasVoiceover ? { voiceover_sha256s: voiceoverSha256s } : {}),
+  });
   const cached = await findCachedJob(cacheKey);
   if (cached?.outputAssetId) return applyCacheHit(node, cached);
 
   await assertAssetsNotOffloaded(upstreamAssetIds);
+  if (hasVoiceover) {
+    await assertAssetsNotOffloaded([...voiceoverAssetIds]);
+  }
 
   const jobId = randomUUID();
   const jobType = "concat.videos";
@@ -1784,6 +1855,7 @@ async function runConcatNode(
     input: {
       storage_keys: storageKeys,
       ...(subtitles ? { subtitles } : {}),
+      ...(hasVoiceover ? { voiceover_storage_keys: voiceoverKeys } : {}),
     },
     callback: {
       event_channel: jobEventChannel(jobId),

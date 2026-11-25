@@ -40,6 +40,8 @@ export interface ConcatCacheInput {
   transition: string;
   /** Per-clip subtitle text — a subtitled concat is a different output. */
   subtitles?: Array<string | null>;
+  /** Per-clip voiceover sha256 — a voiced concat is a different output. */
+  voiceover_sha256s?: Array<string | null>;
 }
 
 export function buildConcatCacheKey(input: ConcatCacheInput): string {
@@ -48,6 +50,7 @@ export function buildConcatCacheKey(input: ConcatCacheInput): string {
     clips: input.clip_sha256s,
     transition: input.transition,
     subs: input.subtitles ?? null,
+    voice: input.voiceover_sha256s ?? null,
   };
   return createHash("sha256").update(stableStringify(canonical)).digest("hex");
 }

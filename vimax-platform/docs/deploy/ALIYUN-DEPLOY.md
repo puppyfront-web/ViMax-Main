@@ -35,6 +35,11 @@ GitHub Actions（海外 runner，出网无限制）
         ▼
 ECS（docker compose -f docker-compose.yml -f docker-compose.prod.yml）
   pull 自建镜像 → （首次部署/数据库变更时 --migrate）→ up -d → /health 探活 → 镜像清理
+        │
+        ▼
+阿里云 OSS（与 ECS 同 region）
+  浏览器 ←presigned URL→ OSS 直传直下（不经 ECS）
+  API/Worker → 内网 endpoint（S3_INTERNAL_ENDPOINT，免公网流量费）
 ```
 
 worker 镜像与服务的对应（三变体同一 Dockerfile，不同 build args，与 base compose 保持一致）：
@@ -44,6 +49,8 @@ worker 镜像与服务的对应（三变体同一 Dockerfile，不同 build args
 | `vimax-worker` | — | worker-image、worker-audio |
 | `vimax-worker-ffmpeg` | `INSTALL_FFMPEG=true` | worker-video、worker-concat |
 | `vimax-worker-agents` | `INSTALL_VIMAX_AGENTS=true` | worker-pipeline |
+
+对象存储：生产直接使用阿里云 OSS（S3 兼容协议，代码零改动），prod override 已将本地 MinIO 缩容为 0（`docker-compose.prod.yml`）。本地开发仍是 MinIO，不受影响。
 
 ## 三、一次性准备
 
@@ -70,8 +77,15 @@ sudo systemctl restart docker
 mkdir -p /opt/vimax
 ```
 
-安全组只放行：`22`（SSH）、`80` / `443`（TLS 反向代理）。反向代理将 Web、API、对象存储域名分别转发到 `127.0.0.1:3010`、`127.0.0.1:3005`、`127.0.0.1:9000`。
-**不要**放行 3005 / 3010 / 9000 / 5432 / 6379 / 9001；这些端口仅供本机反向代理或 Docker 网络使用。
+安全组只放行：`22`（SSH）、`80` / `443`（TLS 反向代理）。反向代理将 Web、API 域名分别转发到 `127.0.0.1:3010`、`127.0.0.1:3005`。
+**不要**放行 3005 / 3010 / 5432 / 6379 / 9000 / 9001；对象存储走 OSS 域名，无需在 ECS 上反代 9000。
+
+### 3. 阿里云 OSS
+
+1. 与 ECS **同 region** 创建私有 Bucket（如 `vimax-assets`）。
+2. 创建 RAM 子账号，仅授予该 Bucket 的读写权限（`AliyunOSSFullAccess` 限定到桶，或自定义策略），用其 AK 作为 `S3_ACCESS_KEY` / `S3_SECRET_KEY`——不要用主账号 AK。
+3. 记录两个 endpoint：公网 `https://oss-<region>.aliyuncs.com`（签发 presigned URL 给浏览器）、内网 `https://oss-<region>-internal.aliyuncs.com`（API/Worker 服务器侧流量，同 region 免流量费）。
+4. 上传/下载走 presigned URL，浏览器直连 OSS，不经 ECS；OSS 公网下行流量是主要费用项，单团队用量一般每月几元，量大自然增长后可挂 CDN。
 
 ### 3. GitHub 仓库配置
 
@@ -99,13 +113,16 @@ mkdir -p /opt/vimax
 DATABASE_URL=postgres://vimax:<强口令>@postgres:5432/vimax
 REDIS_URL=redis://redis:6379
 
-# ── 对象存储：endpoint 必须 HTTPS 浏览器可达，反代至 127.0.0.1:9000 ──
-S3_ENDPOINT=https://assets.<域名>
+# ── 对象存储：阿里云 OSS（S3 兼容，代码零改动）────────────────────────────
+# S3_ENDPOINT 签发 presigned URL 给浏览器（公网 endpoint，HTTPS）；
+# S3_INTERNAL_ENDPOINT 供 API/Worker 服务器侧流量走内网，同 region 免流量费。
+S3_ENDPOINT=https://oss-cn-hangzhou.aliyuncs.com
+S3_INTERNAL_ENDPOINT=https://oss-cn-hangzhou-internal.aliyuncs.com
 S3_BUCKET=vimax-assets
-S3_ACCESS_KEY=<独立应用账号>
-S3_SECRET_KEY=<独立应用密钥>
-S3_REGION=us-east-1
-S3_FORCE_PATH_STYLE=true
+S3_ACCESS_KEY=<RAM 子账号 AK>
+S3_SECRET_KEY=<RAM 子账号 Secret>
+S3_REGION=oss-cn-hangzhou
+S3_FORCE_PATH_STYLE=false
 
 # ── API ──
 API_PORT=3005
@@ -124,8 +141,6 @@ ACR_NAMESPACE=<命名空间>
 IMAGE_TAG=<commit SHA>
 POSTGRES_USER=vimax
 POSTGRES_PASSWORD=<强口令>
-MINIO_ROOT_USER=<独立 MinIO 管理员>
-MINIO_ROOT_PASSWORD=<强口令>
 ```
 
 ## 四、日常操作
@@ -149,7 +164,18 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml ps
 
 注意：drizzle-kit `db:push` 对非破坏性变更（加表/加列）静默应用；涉及删列/改类型时在非交互环境直接失败，需开发者本地评估后手动处理。
 
-## 五、上线前安全须知
+## 五、部署后验证清单
+
+按依赖顺序逐项过：
+
+1. `GET https://api.<域名>/health` 返回 200。
+2. 邀请码注册 + 登录。
+3. 上传一张图片（验浏览器 → OSS presigned PUT 直传）。
+4. 生图 → 生视频 → concat 合成（验 worker 内网 endpoint 上传、字幕烧录）。
+5. shot 生成口播 TTS → 重新合成成片（验配音混入新链路）。
+6. 等待/触发资产 offload 后再次合成同一画布（验 restore 链路在 OSS 下正常）。
+
+## 六、上线前安全须知
 
 - 当前定位为**可信单团队共享空间**（坑 #12）：任何拿到账号的人可见全部画布资源。对外开放注册前必须补资源级授权与租户传播。
 - 必须在 ECS 配置 Nginx/Caddy 等 TLS 反向代理，为 Web、API、对象存储分别配置域名；Web 镜像须以 `https://api.<域名>/trpc` 重建。

@@ -55,6 +55,9 @@ export const config = {
   redisUrl: () => getEnvOptional("REDIS_URL", "redis://localhost:6379"),
   s3: {
     endpoint: () => getEnvOptional("S3_ENDPOINT", "http://localhost:9000"),
+    // 服务器侧（API/Worker）访问对象存储的内网 endpoint（如同 region 的
+    // oss-<region>-internal.aliyuncs.com）。留空回退 S3_ENDPOINT。
+    internalEndpoint: () => getEnvOptional("S3_INTERNAL_ENDPOINT", ""),
     bucket: () => getEnvOptional("S3_BUCKET", "vimax-assets"),
     accessKey: () => getEnvOptional("S3_ACCESS_KEY", "minioadmin"),
     secretKey: () => getEnvOptional("S3_SECRET_KEY", "minioadmin"),

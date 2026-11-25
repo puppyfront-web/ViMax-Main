@@ -36,6 +36,7 @@ export function getDefaultNodeData(
         lfDesc: "",
         motionDesc: "",
         audioDesc: "",
+        voiceoverText: "",
         variationType: "medium",
         ffVisCharIdxs: [],
         lfVisCharIdxs: [],

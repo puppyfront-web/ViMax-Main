@@ -249,6 +249,10 @@ export const ConcatJobPayloadSchema = z.object({
     // Per-clip subtitle text (aligned with storage_keys; null = no subtitle
     // for that clip). Present only when the concat node opts into burning.
     subtitles: z.array(z.string().nullable()).optional(),
+    // Per-clip voiceover audio storage key (aligned with storage_keys; null =
+    // that clip has no voiceover). Mixed in by the worker at each clip's start
+    // offset. Present only when at least one upstream shot has a voiceover.
+    voiceover_storage_keys: z.array(z.string().nullable()).optional(),
   }),
   callback: z.object({
     event_channel: z.string(),

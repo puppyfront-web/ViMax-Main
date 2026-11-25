@@ -245,7 +245,7 @@ export function NodeInspector({
         </p>
         {data &&
           Object.entries(data)
-            .filter(([key]) => key !== "status" && key !== "outputAssetId")
+            .filter(([key]) => key !== "status" && key !== "outputAssetId" && key !== "voiceoverAssetId")
             .map(([key, value]) => (
               <EditableField
                 key={key}
@@ -338,6 +338,7 @@ const FIELD_LABELS: Record<string, string> = {
   lfDesc: "末帧描述",
   motionDesc: "运镜描述",
   audioDesc: "音频描述",
+  voiceoverText: "口播文案",
   shotBrief: "分镜简述",
   cameraIdx: "机位编号",
   variationType: "变体类型",
@@ -362,6 +363,7 @@ const TEXTAREA_FIELDS = new Set([
   "lfDesc",
   "motionDesc",
   "audioDesc",
+  "voiceoverText",
   "shotBrief",
 ]);
 
@@ -763,6 +765,7 @@ function ExtendedSections({
   const gridSplitMut = trpc.canvas.runGridSplit.useMutation();
   const storyPushMut = trpc.canvas.runStoryPush.useMutation();
   const audioMut = trpc.canvas.runAudioGeneration.useMutation();
+  const voiceoverMut = trpc.canvas.runVoiceover.useMutation();
   const storyboard2ShotMut = trpc.canvas.runStoryboard2Shot.useMutation();
 
   return (
@@ -1238,6 +1241,32 @@ function ExtendedSections({
           )}
           {audioMut.isError && (
             <p style={{ fontSize: 10, color: "var(--color-danger)" }}>错误: {audioMut.error.message}</p>
+          )}
+        </CollapsibleSection>
+      )}
+
+      {/* 3j2. Voiceover TTS (shot nodes with a voiceover line) */}
+      {type === "shot" && (
+        <CollapsibleSection title="口播配音">
+          {data.voiceoverAssetId ? (
+            <p style={{ fontSize: 10, color: "var(--color-node-running)", margin: "0 0 6px" }}>
+              已生成配音，合成成片时自动混入
+            </p>
+          ) : null}
+          <button
+            style={BTN_PRIMARY}
+            disabled={voiceoverMut.isPending || !(String(data.voiceoverText ?? "") || String(data.audioDesc ?? "")).trim()}
+            onClick={() => {
+              voiceoverMut.mutate({ canvas_id: cid, node_id: node.id });
+            }}
+          >
+            {data.voiceoverAssetId ? "重新生成口播" : "生成口播"}
+          </button>
+          {voiceoverMut.isPending && (
+            <p style={{ fontSize: 10, color: "var(--color-node-running)" }}>合成中…</p>
+          )}
+          {voiceoverMut.isError && (
+            <p style={{ fontSize: 10, color: "var(--color-danger)" }}>错误: {voiceoverMut.error.message}</p>
           )}
         </CollapsibleSection>
       )}

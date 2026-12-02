@@ -12,9 +12,13 @@ import type { ModelRow } from "../../infrastructure/db/schema.js";
 
 type ModelTypeEnum = typeof schema.models.$inferSelect["type"];
 
+/** A model plus its plaintext credential. Server-side only: pass it through
+ * redactModel before it leaves the API. */
+export type ModelRecord = Omit<ModelDescriptor, "apiKey"> & { apiKey: string | null };
+
 // ── Helpers ──────────────────────────────────────────────────────────
 
-function rowToDescriptor(row: ModelRow): ModelDescriptor {
+export function toModelRecord(row: ModelRow): ModelRecord {
   return {
     id: row.id,
     tenantId: row.tenantId,
@@ -25,8 +29,7 @@ function rowToDescriptor(row: ModelRow): ModelDescriptor {
     vendorModelId: row.vendorModelId ?? null,
     classPath: row.classPath ?? null,
     baseUrl: row.baseUrl ?? null,
-    // Credentials are used server-side and must never be returned by model APIs.
-    apiKey: null,
+    apiKey: row.apiKey ?? null,
     config: (row.config as Record<string, unknown>) ?? {},
     isDefault: row.isDefault === 1,
     isEnabled: row.isEnabled === 1,
@@ -34,6 +37,10 @@ function rowToDescriptor(row: ModelRow): ModelDescriptor {
     createdAt: row.createdAt?.toISOString() ?? new Date().toISOString(),
     updatedAt: row.updatedAt?.toISOString() ?? new Date().toISOString(),
   };
+}
+
+export function redactModel({ apiKey: _apiKey, ...model }: ModelRecord): ModelDescriptor {
+  return { ...model, apiKey: null };
 }
 
 // ── Hardcoded fallback (used when DB is empty or missing a type) ─────
@@ -118,7 +125,7 @@ const HARDCODED_TTS_DEFAULTS: ModelDescriptor[] = [
   },
 ];
 
-const ALL_FALLBACKS: Record<string, ModelDescriptor[]> = {
+const ALL_FALLBACKS: Record<string, ModelRecord[]> = {
   image: HARDCODED_IMAGE_DEFAULTS,
   video: HARDCODED_VIDEO_DEFAULTS,
   text: HARDCODED_TEXT_DEFAULTS,
@@ -127,7 +134,7 @@ const ALL_FALLBACKS: Record<string, ModelDescriptor[]> = {
 
 // ── CRUD ──────────────────────────────────────────────────────────────
 
-export async function getModels(tenantId: string, type?: string): Promise<ModelDescriptor[]> {
+export async function getModels(tenantId: string, type?: string): Promise<ModelRecord[]> {
   const db = getDb();
   const conditions: ReturnType<typeof eq>[] = [
     eq(schema.models.tenantId, tenantId),
@@ -141,12 +148,12 @@ export async function getModels(tenantId: string, type?: string): Promise<ModelD
     .from(schema.models)
     .where(and(...conditions))
     .orderBy(schema.models.priority, schema.models.name);
-  return rows.map(rowToDescriptor);
+  return rows.map(toModelRecord);
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export async function getModelById(id: string): Promise<ModelDescriptor | null> {
+export async function getModelById(id: string): Promise<ModelRecord | null> {
   // Preset ids (e.g. "doubao-seedance-1-0-lite") resolve through the
   // contracts presets, not the DB — a non-UUID here must be a clean miss,
   // not a Postgres uuid-cast error.
@@ -158,13 +165,13 @@ export async function getModelById(id: string): Promise<ModelDescriptor | null> 
     .where(eq(schema.models.id, id))
     .limit(1);
   if (rows.length === 0) return null;
-  return rowToDescriptor(rows[0]!);
+  return toModelRecord(rows[0]!);
 }
 
 export async function createModel(
   tenantId: string,
   input: { name: string; type: string; provider: string; vendorId?: string; vendorModelId?: string; classPath?: string; baseUrl?: string; apiKey?: string; config?: Record<string, unknown>; isDefault?: boolean; isEnabled?: boolean; priority?: number },
-): Promise<ModelDescriptor> {
+): Promise<ModelRecord> {
   const db = getDb();
 
   const rows = await db.transaction(async (tx) => {
@@ -190,13 +197,13 @@ export async function createModel(
       priority: input.priority ?? 0,
     }).returning();
   });
-  return rowToDescriptor(rows[0]!);
+  return toModelRecord(rows[0]!);
 }
 
 export async function updateModel(
   id: string,
   input: Partial<{ name: string; type: string; provider: string; vendorId: string; vendorModelId: string; classPath: string; baseUrl: string; apiKey: string; config: Record<string, unknown>; isDefault: boolean; isEnabled: boolean; priority: number }>,
-): Promise<ModelDescriptor | null> {
+): Promise<ModelRecord | null> {
   const db = getDb();
 
   // Get existing model first
@@ -230,7 +237,7 @@ export async function updateModel(
     return tx.update(schema.models).set(updateData).where(eq(schema.models.id, id)).returning();
   });
   if (rows.length === 0) return null;
-  return rowToDescriptor(rows[0]!);
+  return toModelRecord(rows[0]!);
 }
 
 export async function deleteModel(id: string): Promise<boolean> {
@@ -246,7 +253,7 @@ export async function deleteModel(id: string): Promise<boolean> {
 export async function getDefaultModel(
   tenantId: string,
   type: string,
-): Promise<ModelDescriptor> {
+): Promise<ModelRecord> {
   const db = getDb();
   const rows = await db
     .select()
@@ -262,7 +269,7 @@ export async function getDefaultModel(
     .limit(1);
 
   if (rows.length > 0) {
-    return rowToDescriptor(rows[0]!);
+    return toModelRecord(rows[0]!);
   }
 
   // Fall back to hardcoded defaults

@@ -48,3 +48,8 @@ export const QUEUE_KEY = "vimax:queue:q.image.std";
 export function jobEventChannel(jobId: string): string {
   return `events:job:${jobId}`;
 }
+
+/** Durable copy of a job's terminal event; the worker writes it before publishing. */
+export function jobResultKey(jobId: string): string {
+  return `vimax:job:result:${jobId}`;
+}

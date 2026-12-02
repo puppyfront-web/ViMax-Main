@@ -17,9 +17,13 @@ from pydantic import BaseModel, Field
 from vimax_image_worker.asset_downloader import download_objects
 from vimax_image_worker.asset_uploader import upload_file
 from vimax_image_worker.reporter import JobReporter
-from vimax_image_worker.worker_retry import retry_backoff_seconds, should_retry
+from vimax_image_worker.worker_retry import retry_backoff_seconds, run_with_deadline, should_retry
 
 logger = logging.getLogger(__name__)
+
+# ffprobe 只读元数据；ffmpeg 的字幕烧录要整片重编码，给足余量。
+FFPROBE_TIMEOUT_SEC = 30
+FFMPEG_TIMEOUT_SEC = 600
 
 # botocore 的 5xx/容量类错误（如 S3 SlowDown）只以文本出现在 ClientError
 # 消息里，无法按类型识别。
@@ -27,9 +31,13 @@ _TRANSIENT_ERROR = re.compile(r"timeout|temporarily|connection reset|slowdown|50
 
 
 def _is_retryable(exc: Exception) -> bool:
-    # boto3 网络类异常（endpoint/read 错误）继承内置 ConnectionError；其余
-    # 失败（ffmpeg、片段不足）是确定性的，重试无意义。
-    return isinstance(exc, (TimeoutError, ConnectionError)) or bool(_TRANSIENT_ERROR.search(str(exc)))
+    # boto3 网络类异常（endpoint/read 错误）继承内置 ConnectionError，ffmpeg
+    # 超时抛 TimeoutExpired；其余失败（ffmpeg 退出码、片段不足）是确定性的，
+    # 重试无意义。
+    return (
+        isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, ConnectionError))
+        or bool(_TRANSIENT_ERROR.search(str(exc)))
+    )
 
 
 class ConcatJobInput(BaseModel):
@@ -72,7 +80,7 @@ def _probe_duration(path: Path) -> float:
             "-of", "default=noprint_wrappers=1:nokey=1",
             str(path),
         ],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=FFPROBE_TIMEOUT_SEC,
     )
     if result.returncode != 0:
         raise RuntimeError(f"ffprobe failed on {path.name}: {result.stderr}")
@@ -88,7 +96,7 @@ def _has_audio_stream(path: Path) -> bool:
             "-of", "csv=p=0",
             str(path),
         ],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=FFPROBE_TIMEOUT_SEC,
     )
     return result.returncode == 0 and bool(result.stdout.strip())
 
@@ -136,7 +144,7 @@ def _concat_videos(input_paths: list[Path], output_path: Path) -> None:
         str(output_path),
     ]
     logger.info("Running: %s", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT_SEC)
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg concat failed: {result.stderr}")
 
@@ -157,7 +165,7 @@ def _burn_subtitles(input_path: Path, srt_path: Path, output_path: Path) -> None
         str(output_path),
     ]
     logger.info("Burning subtitles: %s", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT_SEC)
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg subtitle burn failed: {result.stderr}")
 
@@ -222,7 +230,7 @@ def _mix_voiceovers(
         str(output_path),
     ]
     logger.info("Mixing voiceovers: %s", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT_SEC)
     if result.returncode != 0:
         raise RuntimeError(f"ffmpeg voiceover mix failed: {result.stderr}")
 
@@ -337,4 +345,7 @@ async def _run_concat(payload: ConcatJobPayload, redis_client) -> None:
 
 def handle_concat_job(raw: dict[str, Any], redis_client) -> None:
     payload = ConcatJobPayload.model_validate(raw)
-    asyncio.run(_run_concat(payload, redis_client))
+    run_with_deadline(
+        _run_concat(payload, redis_client),
+        JobReporter(redis_client, payload.callback.event_channel, payload.job_id),
+    )

@@ -245,7 +245,7 @@ export function NodeInspector({
         </p>
         {data &&
           Object.entries(data)
-            .filter(([key]) => key !== "status" && key !== "outputAssetId" && key !== "voiceoverAssetId")
+            .filter(([key]) => !HIDDEN_DATA_FIELDS.has(key))
             .map(([key, value]) => (
               <EditableField
                 key={key}
@@ -354,6 +354,9 @@ const FIELD_LABELS: Record<string, string> = {
   seed: "随机种子",
   clipOrder: "片段顺序",
 };
+
+/** Runtime state and pipeline bookkeeping — never shown as editable data. */
+const HIDDEN_DATA_FIELDS = new Set(["status", "outputAssetId", "voiceoverAssetId", "shotIdx"]);
 
 const TEXTAREA_FIELDS = new Set([
   "prompt",

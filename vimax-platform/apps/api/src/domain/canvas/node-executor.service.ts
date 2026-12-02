@@ -14,10 +14,10 @@ import type {
   ShotNodeData,
   StoryboardCellNodeData,
 } from "@vimax/contracts";
-import { composeImagePrompt, getImageModel, getMotionPreset, getVideoModel, getVideoAspectRatio, getVideoStylePreset, DEFAULT_TTS_MODEL } from "@vimax/contracts";
+import { composeImagePrompt, getImageModel, getMotionPreset, getVideoModel, getVideoAspectRatio, getVideoStylePreset, DEFAULT_TTS_MODEL, RUNNABLE_NODE_TYPE_SET } from "@vimax/contracts";
 import { KEY_LIGHT_POSITIONS, RIM_LIGHT_PRESETS, AMBIENT_LIGHT_OPTIONS } from "@vimax/contracts";
 import { getDefaultModel, getModelById, getModels } from "../model/model.service.js";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { config } from "../../config/env.js";
 import { getDb } from "../../infrastructure/db/client.js";
 import { assets, canvasEdges, canvasNodes, canvases, jobEvents, jobs } from "../../infrastructure/db/schema.js";
@@ -40,11 +40,14 @@ import {
 import { setNodeStatus, updateNodeDataField, markDownstreamDirty } from "./canvas.service.js";
 import {
   normalizeCharacterAssets,
+  orderUpstreamInputs,
   pickByHandle,
   readyDirtyChildrenOf,
   readyDirtyNodes,
   resolveShotMode,
   resolveUpstreamInputs,
+  resolveVideoSceneSources,
+  sceneOrderOf,
   type EdgeLike,
   type NodeRuntimeLike,
   type UpstreamInput,
@@ -178,8 +181,10 @@ export async function runNode(input: NodeRunInput): Promise<NodeRunOutput> {
         return runAudioNode(node, upstreamAssetIds);
       case "video":
         return await runVideoNode(node, upstream);
+      // The concat re-collects its inputs itself: it is the one node whose
+      // input order is part of the result.
       case "concat":
-        return await runConcatNode(node, upstreamAssetIds);
+        return await runConcatNode(node);
       default:
         throw new Error("canvas.node_type_not_runnable");
     }
@@ -493,10 +498,15 @@ export async function pickVariant(
 // Returns handle-aware inputs so node executors can bind the right asset
 // to the right slot (e.g. `first_frame` vs `last_frame`). The flat-id
 // helper below is a convenience for nodes that only consume references.
+//
+// Inputs come back in the order the target should consume them: an explicit
+// `preferredOrder` of source node ids wins, then the storyboard position the
+// sources carry, then the order the edges were wired in.
 
 async function collectUpstreamAssets(
   canvasId: string,
   nodeId: string,
+  preferredOrder: readonly string[] = [],
 ): Promise<UpstreamInput[]> {
   const db = getDb();
 
@@ -512,7 +522,8 @@ async function collectUpstreamAssets(
         eq(canvasEdges.canvasId, canvasId),
         eq(canvasEdges.targetNodeId, nodeId),
       ),
-    );
+    )
+    .orderBy(asc(canvasEdges.createdAt), asc(canvasEdges.id));
 
   if (incoming.length === 0) return [];
 
@@ -522,6 +533,7 @@ async function collectUpstreamAssets(
       id: canvasNodes.id,
       type: canvasNodes.type,
       outputAssetId: canvasNodes.outputAssetId,
+      data: canvasNodes.data,
     })
     .from(canvasNodes)
     .where(
@@ -538,17 +550,15 @@ async function collectUpstreamAssets(
       outputAssetId: n.outputAssetId,
     }]),
   );
+  const sceneOrder = new Map(sourceNodes.map((n) => [n.id, sceneOrderOf(n.data).shotIdx]));
 
-  return resolveUpstreamInputs(
-    incoming.map((e) => ({
-      sourceNodeId: e.sourceNodeId,
-      targetNodeId: nodeId,
-      sourceHandle: e.sourceHandle,
-      targetHandle: e.targetHandle,
-    })),
-    nodeMap,
-    nodeId,
-  );
+  const connections = incoming.map((e) => ({
+    sourceNodeId: e.sourceNodeId,
+    targetNodeId: nodeId,
+    sourceHandle: e.sourceHandle,
+    targetHandle: e.targetHandle,
+  }));
+  return resolveUpstreamInputs(orderUpstreamInputs(connections, sceneOrder, preferredOrder), nodeMap, nodeId);
 }
 
 /** Flat list of upstream output asset ids, in edge order. */
@@ -1481,50 +1491,39 @@ async function runVideoNode(
 
   // Copy-driven mode (LibTV parity): the video is driven by the shot's
   // script copy plus the nearest uploaded reference image — no per-shot
-  // first-frame generation. Walk one hop up from the direct upstreams to
-  // read the shot copy and to find a reference asset when the direct
-  // upstream carries no output (a shot in this mode never does).
+  // first-frame generation. Both live one hop up: the shot never has an
+  // output in this mode, and the reference image is wired in as the first
+  // frame.
   const db = getDb();
-  let shotDesc = "";
-  let referenceAssetId: string | null = null;
-  if (firstFrameId == null || upstream.every((i) => !i.assetId)) {
-    const sourceRows = await db
-      .select({
-        id: canvasNodes.id,
-        type: canvasNodes.type,
-        data: canvasNodes.data,
-        outputAssetId: canvasNodes.outputAssetId,
-      })
-      .from(canvasEdges)
-      .innerJoin(canvasNodes, eq(canvasNodes.id, canvasEdges.sourceNodeId))
-      .where(eq(canvasEdges.targetNodeId, node.id));
+  const sourceRows = await db
+    .select({
+      id: canvasNodes.id,
+      type: canvasNodes.type,
+      data: canvasNodes.data,
+      outputAssetId: canvasNodes.outputAssetId,
+    })
+    .from(canvasEdges)
+    .innerJoin(canvasNodes, eq(canvasNodes.id, canvasEdges.sourceNodeId))
+    .where(and(eq(canvasEdges.canvasId, node.canvasId), eq(canvasEdges.targetNodeId, node.id)));
 
-    for (const src of sourceRows) {
-      if (src.type === "shot" && !shotDesc) {
-        shotDesc = ((src.data as Record<string, unknown>).ffDesc as string) ?? "";
-      }
-      if (src.type === "image" && src.outputAssetId && !referenceAssetId) {
-        referenceAssetId = src.outputAssetId;
-      }
-    }
-    if (!referenceAssetId) {
-      const shotIds = sourceRows.filter((s) => s.type === "shot").map((s) => s.id);
-      if (shotIds.length > 0) {
-        const grandRows = await db
-          .select({
-            type: canvasNodes.type,
-            outputAssetId: canvasNodes.outputAssetId,
-          })
-          .from(canvasEdges)
-          .innerJoin(canvasNodes, eq(canvasNodes.id, canvasEdges.sourceNodeId))
-          .where(inArray(canvasEdges.targetNodeId, shotIds));
-        referenceAssetId =
-          grandRows.find((g) => g.type === "image" && g.outputAssetId)?.outputAssetId ?? null;
-      }
+  const { shotDesc, referenceAssetId } = resolveVideoSceneSources(sourceRows);
+  let effectiveFirstFrameId: string | null = firstFrameId ?? referenceAssetId;
+  if (!effectiveFirstFrameId) {
+    // 镜头自己也没接参考图时，再看镜头的上一跳
+    const shotIds = sourceRows.filter((source) => source.type === "shot").map((source) => source.id);
+    if (shotIds.length > 0) {
+      const grandRows = await db
+        .select({
+          type: canvasNodes.type,
+          outputAssetId: canvasNodes.outputAssetId,
+        })
+        .from(canvasEdges)
+        .innerJoin(canvasNodes, eq(canvasNodes.id, canvasEdges.sourceNodeId))
+        .where(and(eq(canvasEdges.canvasId, node.canvasId), inArray(canvasEdges.targetNodeId, shotIds)));
+      effectiveFirstFrameId =
+        grandRows.find((g) => g.type === "image" && g.outputAssetId)?.outputAssetId ?? null;
     }
   }
-
-  const effectiveFirstFrameId = firstFrameId ?? referenceAssetId;
   if (!effectiveFirstFrameId) {
     throw new Error("canvas.video_needs_upstream_frames");
   }
@@ -1669,15 +1668,14 @@ async function runVideoNode(
 
 /**
  * Per-clip voiceover subtitle text for a concat node, aligned with the
- * upstream asset order (voiceoverText preferred, audioDesc as fallback).
+ * given upstream order (voiceoverText preferred, audioDesc as fallback).
  * Returns undefined when no upstream shot carries any text — the worker
  * then skips the subtitle pass entirely.
  */
 async function collectUpstreamSubtitles(
   canvasId: string,
-  nodeId: string,
+  upstream: UpstreamInput[],
 ): Promise<Array<string | null> | undefined> {
-  const upstream = await collectUpstreamAssets(canvasId, nodeId);
   const sourceIds = [...new Set(upstream.map((input) => input.sourceNodeId))];
   if (sourceIds.length === 0) return undefined;
 
@@ -1706,9 +1704,8 @@ async function collectUpstreamSubtitles(
  */
 async function collectUpstreamVoiceovers(
   canvasId: string,
-  nodeId: string,
+  upstream: UpstreamInput[],
 ): Promise<Map<string, { assetId: string; storageKey: string; sha256: string }>> {
-  const upstream = await collectUpstreamAssets(canvasId, nodeId);
   const sourceIds = [...new Set(upstream.map((input) => input.sourceNodeId))];
   if (sourceIds.length === 0) return new Map();
 
@@ -1751,26 +1748,50 @@ async function collectUpstreamVoiceovers(
   return result;
 }
 
+/** Runnable upstream nodes that have not finished. */
+async function unfinishedRunnableUpstreams(canvasId: string, nodeId: string): Promise<string[]> {
+  const db = getDb();
+  const rows = await db
+    .select({ id: canvasNodes.id, type: canvasNodes.type, status: canvasNodes.status })
+    .from(canvasEdges)
+    .innerJoin(canvasNodes, eq(canvasNodes.id, canvasEdges.sourceNodeId))
+    .where(and(eq(canvasEdges.canvasId, canvasId), eq(canvasEdges.targetNodeId, nodeId)));
+  return rows
+    .filter((row) => RUNNABLE_NODE_TYPE_SET.has(row.type) && row.status !== "done")
+    .map((row) => row.id);
+}
+
+/**
+ * Concatenates every wired clip in scene order. All runnable upstreams must
+ * have finished: a missing clip, or one kept from before a re-run, would
+ * present an incomplete film as a success.
+ */
 async function runConcatNode(
   node: typeof canvasNodes.$inferSelect,
-  upstreamAssetIds: string[],
 ): Promise<NodeRunOutput> {
+  const data = node.data as { transition?: string; burnSubtitles?: boolean; clipOrder?: string[] };
+  const transition = data.transition ?? "default";
+
+  if ((await unfinishedRunnableUpstreams(node.canvasId, node.id)).length > 0) {
+    throw new Error("canvas.concat_upstream_incomplete");
+  }
+
+  // 片段顺序即成片顺序，字幕与配音都按这同一份顺序对齐。
+  const upstream = await collectUpstreamAssets(node.canvasId, node.id, data.clipOrder ?? []);
+  const upstreamAssetIds = upstream.map((input) => input.assetId);
   if (upstreamAssetIds.length < 2) {
     throw new Error("canvas.concat_needs_upstream_videos");
   }
-
-  const data = node.data as { transition?: string; burnSubtitles?: boolean };
-  const transition = data.transition ?? "default";
 
   // 口播字幕：opt-in（node.data.burnSubtitles）时，从上游 shot 节点收集
   // 每个片段的口播文案（voiceoverText 优先，回退 audioDesc）。
   let subtitles: Array<string | null> | undefined;
   if (data.burnSubtitles) {
-    subtitles = await collectUpstreamSubtitles(node.canvasId, node.id);
+    subtitles = await collectUpstreamSubtitles(node.canvasId, upstream);
   }
 
   // 口播音轨：上游 shot 已生成配音（voiceoverAssetId）时自动混入成片。
-  const voiceoverByAsset = await collectUpstreamVoiceovers(node.canvasId, node.id);
+  const voiceoverByAsset = await collectUpstreamVoiceovers(node.canvasId, upstream);
 
   const db = getDb();
   // Resolve every clip's storage key + sha256 in a single query.
@@ -3001,7 +3022,8 @@ export async function runStoryboard2Shot(
 
   const decomp = parseDecomposition(response.text);
   if (!decomp) throw new Error("canvas.storyboard_decompose_failed");
-  const shotData = buildShotNodeData(decomp);
+  // 分镜序号随链路下传：合成按它排列片段
+  const shotData = { ...buildShotNodeData(decomp), ...sceneOrderOf(data) };
 
   const shotNodeId = randomUUID();
   const edgeId = randomUUID();

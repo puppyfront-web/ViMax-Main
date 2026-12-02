@@ -113,6 +113,8 @@ services:
       minio-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    # SIGTERM 后让在跑的任务跑完再退出；被 SIGKILL 的任务会在重启时重新入队并重复计费。
+    stop_grace_period: 10m
 
   worker-video:
     build:
@@ -135,6 +137,8 @@ services:
       minio-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    # SIGTERM 后让在跑的任务跑完再退出；被 SIGKILL 的任务会在重启时重新入队并重复计费。
+    stop_grace_period: 10m
 
   worker-concat:
     build:
@@ -157,6 +161,8 @@ services:
       minio-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    # SIGTERM 后让在跑的任务跑完再退出；被 SIGKILL 的任务会在重启时重新入队并重复计费。
+    stop_grace_period: 10m
 
   worker-pipeline:
     build:
@@ -179,6 +185,8 @@ services:
       minio-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    # SIGTERM 后让在跑的任务跑完再退出；被 SIGKILL 的任务会在重启时重新入队并重复计费。
+    stop_grace_period: 10m
 
   worker-audio:
     build:
@@ -199,6 +207,7 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+    stop_grace_period: 10m
 
 volumes:
   postgres_data:

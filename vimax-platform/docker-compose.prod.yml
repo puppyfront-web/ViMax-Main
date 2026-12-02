@@ -11,12 +11,15 @@
 
 services:
   postgres:
+    # 基础镜像由 CI 中转推到 ACR（workflow mirror-base job），ECS 不依赖 Docker Hub
+    image: ${ACR_REGISTRY:?set ACR_REGISTRY}/${ACR_NAMESPACE:?set ACR_NAMESPACE}/postgres:16-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     ports: !override []
 
   redis:
+    image: ${ACR_REGISTRY:?set ACR_REGISTRY}/${ACR_NAMESPACE:?set ACR_NAMESPACE}/redis:7-alpine
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     ports: !override []
     volumes:
@@ -114,7 +117,7 @@ services:
         condition: service_healthy
 
   migrate:
-    image: node:22-alpine
+    image: ${ACR_REGISTRY:?set ACR_REGISTRY}/${ACR_NAMESPACE:?set ACR_NAMESPACE}/node:22-alpine
     profiles: ["migrate"]
     working_dir: /src/vimax-platform
     volumes:

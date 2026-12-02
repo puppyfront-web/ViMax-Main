@@ -1,0 +1,43 @@
+# ViMax 生产反向代理模板：web + api（含 /ws WebSocket）。
+# 使用：sed 替换 __WEB_DOMAIN__ / __API_DOMAIN__ 后放入 /etc/nginx/conf.d/，
+# 证书用 certbot --nginx -d <域名> 签发，certbot 会自动改写为 HTTPS + 跳转。
+
+# ── API ──
+server {
+    listen 80;
+    server_name __API_DOMAIN__;
+
+    # 资产上传直传 OSS，经 API 的请求体都很小
+    client_max_body_size 10m;
+
+    # Chat WebSocket（长连接：对话与出片进度推送）
+    location /ws {
+        proxy_pass http://127.0.0.1:3005;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3005;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+# ── Web ──
+server {
+    listen 80;
+    server_name __WEB_DOMAIN__;
+
+    location / {
+        proxy_pass http://127.0.0.1:3010;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

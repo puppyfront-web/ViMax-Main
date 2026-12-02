@@ -78,6 +78,7 @@ jobs:
         with:
           context: vimax-platform
           file: vimax-platform/${{ matrix.dockerfile }}
+          provenance: false
           push: true
           tags: |
             ${{ secrets.ACR_REGISTRY }}/${{ secrets.ACR_NAMESPACE }}/${{ matrix.image }}:${{ github.sha }}
@@ -112,6 +113,7 @@ jobs:
         with:
           context: vimax-platform
           file: vimax-platform/apps/web/Dockerfile
+          provenance: false
           push: true
           tags: |
             ${{ secrets.ACR_REGISTRY }}/${{ secrets.ACR_NAMESPACE }}/vimax-web:${{ github.sha }}
@@ -123,9 +125,37 @@ jobs:
           cache-from: type=gha,scope=vimax-web
           cache-to: type=gha,scope=vimax-web,mode=max
 
+  # 基础镜像中转：postgres / redis / node 推到 ACR，ECS 拉取不再依赖
+  # Docker Hub（坑 #9 的根治方案；已存在即跳过，防 Docker Hub 限流）
+  mirror-base:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [postgres:16-alpine, redis:7-alpine, node:22-alpine]
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.ACR_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Mirror ${{ matrix.image }} to ACR
+        run: |
+          TARGET="${{ secrets.ACR_REGISTRY }}/${{ secrets.ACR_NAMESPACE }}/${{ matrix.image }}"
+          if docker manifest inspect "$TARGET" >/dev/null 2>&1; then
+            echo "already mirrored: $TARGET"
+            exit 0
+          fi
+          docker pull "${{ matrix.image }}"
+          docker tag "${{ matrix.image }}" "$TARGET"
+          docker push "$TARGET"
+
   deploy:
     runs-on: ubuntu-latest
-    needs: [build, build-web]
+    needs: [build, build-web, mirror-base]
     permissions:
       contents: read
     steps:

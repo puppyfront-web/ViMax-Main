@@ -26,6 +26,7 @@ from vimax_image_worker.asset_uploader import upload_file
 from vimax_image_worker.reporter import JobReporter
 from vimax_image_worker.text_renderer import render_text_layers
 from vimax_image_worker.tracing import export_job_span
+from vimax_image_worker.worker_retry import run_with_deadline
 
 logger = logging.getLogger(__name__)
 
@@ -293,7 +294,9 @@ async def _run(payload: ImageJobPayload, redis_client) -> None:
     await reporter.started()
 
     started_ms = time.time() * 1000
-    status = "completed"
+    # 失败优先：墙钟超时注入的 CancelledError 会跳过 except Exception 直达
+    # finally，默认 completed 会把超时任务在观测里标成成功。
+    status = "failed"
     trace_attrs = {
         "job_id": payload.job_id,
         "job_type": payload.job_type,
@@ -309,10 +312,10 @@ async def _run(payload: ImageJobPayload, redis_client) -> None:
         else:
             output = await _run_generation_job(payload, workdir, reporter)
         await reporter.completed(output)
+        status = "completed"
     except Exception as exc:
         logger.exception("Job %s failed", payload.job_id)
         code, message, retryable = _map_error(exc)
-        status = "failed"
         trace_attrs["error_code"] = code
         if should_retry(payload.attempt, retryable):
             delay = retry_backoff_seconds(payload.attempt)
@@ -363,4 +366,7 @@ def _map_error(exc: Exception) -> tuple[str, str, bool]:
 
 def handle_image_job(raw: dict[str, Any], redis_client) -> None:
     payload = ImageJobPayload.model_validate(raw)
-    asyncio.run(_run(payload, redis_client))
+    run_with_deadline(
+        _run(payload, redis_client),
+        JobReporter(redis_client, payload.callback.event_channel, payload.job_id),
+    )

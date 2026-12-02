@@ -94,7 +94,7 @@ export type ServerWsMessage =
   | { type: "pipeline.stage_done"; runId: string; canvasId: string; stage: PipelineStage }
   | { type: "pipeline.node_failed"; runId: string; canvasId: string; stage: PipelineStage; nodeId: string; error: string }
   | { type: "pipeline.node_skipped"; runId: string; canvasId: string; stage: PipelineStage; nodeId: string; reason: string }
-  | { type: "pipeline.finished"; runId: string; canvasId: string; summary: { succeeded: number; failed: number; skipped?: number; cancelled?: boolean; message?: string } }
+  | { type: "pipeline.finished"; runId: string; canvasId: string; status: "done" | "failed" | "cancelled"; summary: { succeeded: number; failed: number; skipped?: number; message?: string } }
   // Reuse existing job progress events via WebSocket
   | { type: "job.progress"; jobId: string; progress: number }
   | { type: "job.completed"; jobId: string; outputAssetId: string }

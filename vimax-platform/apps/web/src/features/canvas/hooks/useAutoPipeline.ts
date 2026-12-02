@@ -2,42 +2,24 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import type { PipelineStage, ServerWsMessage } from "@vimax/contracts";
+import type { ServerWsMessage } from "@vimax/contracts";
 import { trpc } from "@/lib/trpc/client";
 import { sharedCanvasWs } from "@/lib/websocket/shared-ws";
+import {
+  idleState,
+  initialStages,
+  reconcileRunSnapshot,
+  type AutoPipelineState,
+} from "../pipeline-run-state";
 
-export interface PipelineStageState {
-  stage: PipelineStage;
-  status: "pending" | "running" | "done" | "failed";
-  done: number;
-  total: number;
-}
-
-export interface AutoPipelineState {
-  runId: string | null;
-  status: "idle" | "running" | "done" | "failed" | "cancelled";
-  stages: PipelineStageState[];
-  summary: { succeeded: number; failed: number; skipped?: number; message?: string } | null;
-}
-
-const STAGE_ORDER: PipelineStage[] = ["storyboard", "shot", "image", "video", "concat"];
-
-function initialStages(): PipelineStageState[] {
-  return STAGE_ORDER.map((stage) => ({
-    stage,
-    status: "pending",
-    done: 0,
-    total: 0,
-  }));
-}
+export type { AutoPipelineState } from "../pipeline-run-state";
 
 export function useAutoPipeline(canvasId: string) {
-  const [state, setState] = useState<AutoPipelineState>({
-    runId: null,
-    status: "idle",
-    stages: initialStages(),
-    summary: null,
-  });
+  const [state, setState] = useState<AutoPipelineState>(idleState);
+  const runQuery = trpc.canvas.getPipelineRun.useQuery(
+    { canvas_id: canvasId },
+    { enabled: !!canvasId },
+  );
 
   const runMutation = trpc.canvas.runAutoPipeline.useMutation();
   const retryMutation = trpc.canvas.retryFailed.useMutation();
@@ -59,6 +41,14 @@ export function useAutoPipeline(canvasId: string) {
   useEffect(() => {
     retryRef.current = retryFailed;
   }, [retryFailed]);
+
+  // 运行只存在于服务端进程内存：刷新或断线重连后按运行记录对齐，否则会
+  // 丢掉正在跑的运行（无法再取消），或错过结束事件一直转圈。
+  useEffect(() => {
+    const run = runQuery.data;
+    if (!run) return;
+    setState((prev) => reconcileRunSnapshot(prev, run));
+  }, [runQuery.data]);
 
   useEffect(() => {
     const unsubscribe = sharedCanvasWs.subscribe(canvasId, (msg: ServerWsMessage) => {
@@ -90,9 +80,7 @@ export function useAutoPipeline(canvasId: string) {
         case "pipeline.stage_done":
           setState((prev) => ({
             ...prev,
-            stages: prev.stages.map((s) =>
-              s.stage === msg.stage ? { ...s, status: "done" } : s,
-            ),
+            stages: prev.stages.map((s) => (s.stage === msg.stage ? { ...s, status: "done" } : s)),
           }));
           break;
         case "pipeline.node_failed":
@@ -107,7 +95,7 @@ export function useAutoPipeline(canvasId: string) {
           const failed = msg.summary.failed;
           setState((prev) => ({
             ...prev,
-            status: msg.summary.cancelled ? "cancelled" : failed > 0 ? "failed" : "done",
+            status: msg.status,
             summary: {
               succeeded: msg.summary.succeeded,
               failed,
@@ -115,8 +103,14 @@ export function useAutoPipeline(canvasId: string) {
               message: msg.summary.message,
             },
           }));
-          const text = msg.summary.message ?? `完成 ${msg.summary.succeeded} 项，失败 ${failed} 项`;
-          if (failed > 0) {
+          if (msg.status === "cancelled") {
+            toast.info("已取消出片");
+            break;
+          }
+          const text =
+            msg.summary.message ??
+            (msg.status === "failed" ? "出片中断" : `完成 ${msg.summary.succeeded} 项，失败 ${failed} 项`);
+          if (msg.status === "failed" || failed > 0) {
             toast.warning(text, {
               action: { label: "重试失败项", onClick: () => void retryRef.current?.() },
               duration: 12000,

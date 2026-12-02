@@ -114,6 +114,9 @@ export interface StoryboardCellNodeData {
   /** Optional audio/dialogue cue carried over from the storyboard; forwarded
    * into the decomposed shot node. */
   audioDesc?: string;
+  /** 0-based position in the script; handed down the shot → image → video
+   * chain so a concat can order its clips. */
+  shotIdx?: number;
 }
 
 export interface ShotNodeData {
@@ -124,6 +127,8 @@ export interface ShotNodeData {
   variationType: "large" | "medium" | "small";
   ffVisCharIdxs: number[];
   lfVisCharIdxs: number[];
+  /** Inherited from the source storyboard cell (see StoryboardCellNodeData). */
+  shotIdx?: number;
   /** 折叠为首帧 prompt 的 "Avoid: ..." 从句（见 runShotNode）。 */
   negativePrompt?: string;
   /** 口播文案（广告镜头的台词）。TTS 以此合成配音；无则回退 audioDesc。 */
@@ -151,6 +156,8 @@ export interface ImageNodeData {
   modelId: string;
   size: string;
   seed?: number;
+  /** Inherited from the source storyboard cell (see StoryboardCellNodeData). */
+  shotIdx?: number;
   /** Direct reference assets (in addition to upstream node outputs). */
   referenceAssetIds?: string[];
   /** E-commerce domain kind — drives icon, defaults and preset UI. */
@@ -335,11 +342,15 @@ export interface VideoNodeData {
   fps?: number;              // 16 | 24
   negativePrompt?: string;
   stylePresetId?: string;    // VIDEO_STYLE_PRESETS preset id
+  /** Inherited from the source storyboard cell (see StoryboardCellNodeData). */
+  shotIdx?: number;
 }
 
 export interface ConcatNodeData {
   transition: string;
-  /** Ordered list of upstream video node IDs (optional — defaults to edge order). */
+  /** Ordered list of upstream video node IDs. When set it decides the clip
+   * order; otherwise clips follow the storyboard position they carry, then
+   * the order the edges were wired. */
   clipOrder?: string[];
 }
 

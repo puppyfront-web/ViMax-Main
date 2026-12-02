@@ -43,6 +43,12 @@ Agent ↔ job type 对照（`packages/contracts/src/job-types.ts` `PIPELINE_JOB_
 
 手动触发走 tRPC：`runIdea2Script` / `runPlanScript` / `runEnhanceScript` / `runScript2Characters` / `runNovel2Scenes`（小说改编）/ `runSelectReference` / `runSelectBestImage`（多变体选优）/ `runCameraTree` / `runCharacterPortraits` / `runStoryPush`。
 
+## 片序与合成
+
+- **分镜序号是唯一的剧本顺序记录**：分镜格整批插入、时间戳相同，所以落库时写入 `shotIdx`（剧本中的位置，从 0 起），并沿 `shot → image → video` 下传（`canvas-graph.ts` `sceneOrderOf`）。合成节点的输入按它排序（`orderUpstreamInputs`）；没有序号的手工节点排在后面并保持连线顺序；合成节点的 `data.clipOrder`（源节点 id 列表）可显式覆盖
+- **合成要求所有可运行的上游都已完成**，否则报 `canvas.concat_upstream_incomplete`，不会用缺失或过期的片段拼出残缺成片
+- **文案驱动模式**（画布上有上传的参考图）下，视频提示词里的镜头文案取自上一跳的 shot 节点，与是否接了首帧无关——否则同时长的镜头会共用一个提示词和缓存键
+
 ## 广告创作链（ad creative）
 
 广告域方法论的单一来源见 `docs/specs/AD-CREATIVE-RESEARCH.md`，词条/结构在 `packages/contracts/src/ad-creative.ts`：
@@ -61,6 +67,17 @@ Agent ↔ job type 对照（`packages/contracts/src/job-types.ts` `PIPELINE_JOB_
 - 下游依赖防护：offload 前检查资产生产节点是否仍有非 done 的直接下游（image→video→concat 的下一跳还要从对象存储读该二进制），有则跳过（`downstream_pending`）；TTL 清扫只避让 running 状态的下游，遗弃链到点仍清
 - 用户手动「存到云端」走既有 requestUpload 通道，产物标记 `source=upload`，永不自动清除
 - `assets.offloaded_at` 非空 = 二进制已不在云端（元数据行保留以维持节点引用）
+
+## 任务可靠性与出片运行记录
+
+- **终态事件先落盘再发布**：worker 发 Pub/Sub 前先把 `completed` / `failed` 写入 `vimax:job:result:<job_id>`（TTL 24h，`reporter.py`）。Pub/Sub 没有订阅者时直接丢弃，所以 API 启动时和每轮任务清扫先按在途任务对账补放（`job-stall.ts` `replayStoredJobResults`），再清理僵尸任务——顺序不能反。事件处理在 `consumer.ts` 串行化，补放与实时事件不会并发作用于同一任务
+- **优雅停机**：`server.ts` 收到 SIGTERM 后停止接收新请求，等正在处理的事件写完再退出（上限 8s，早于 Docker 的 10s SIGKILL）；worker 的 `stop_grace_period: 10m` 让在跑的任务跑完，避免重启时重新入队重复计费
+- **worker 墙钟上限**：job 单次执行最多 30 分钟（`worker_retry.run_with_deadline`，BullMQ 层 requeue 会重新计时），超时按 `worker.timeout` 终态失败、业务自身 TimeoutError 不受影响；ffmpeg/ffprobe 调用均带 subprocess timeout
+- **出片运行落库**：`pipeline_runs` 记录每次一键出片的状态与阶段。运行本身只活在 API 进程内存，启动时把遗留的 `running` 标记为 `interrupted`；前端加载画布或 WebSocket 重连后经 `canvas.getPipelineRun` 恢复进度条与「停止」按钮。`pipeline.finished` 携带明确的 `status`（done / failed / cancelled）。运行记录读写失败只告警，不影响出片本身
+
+## 模型凭据
+
+`model.service.ts` 对内返回带明文 Key 的 `ModelRecord`，供生成链路取用；**任何 tRPC 输出必须先经 `redactModel`**（`routers/model.ts`、`router.ts` 已处理）。不要在 service 层把 Key 置空——文本/TTS 任务没有环境变量兜底，会直接 `provider.invalid_key`。
 
 ## 已移除
 

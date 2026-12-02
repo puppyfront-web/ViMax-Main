@@ -14,7 +14,7 @@
 | 6 | 服务器上的 `.env` 被同步删掉 | 密钥只存在于服务器（不入库），`rsync --delete` 会将其删除，全部服务因缺配置瘫痪 | rsync `--exclude '.env'`（被排除的路径同时受删除保护），.env 只在服务器手工维护 | 本次新增 |
 | 7 | DB schema 不随 compose 迁移 | compose 无迁移步骤，首次部署无表 api 直接起不来；schema 变更不生效 | `docker-compose.prod.yml` 增加 `migrate` profile 服务（node:22 容器内执行 `pnpm --filter @vimax/api db:push`），workflow 手动勾选触发；破坏性变更 drizzle-kit 会拒绝，需人工处理 | `apps/api/package.json` `db:push` |
 | 8 | `API_PORT` 默认 3001 ≠ 容器映射 3005 | 默认端口与生产容器端口不同 | 生产 Compose 显式设置 `API_PORT=3005`，API 健康端点依赖数据库、Redis 与事件消费者就绪后才返回 200 | `apps/api/src/server.ts` |
-| 9 | ECS 拉 Docker Hub 超时 | 国内拉 `postgres` / `redis` / `minio` 官方镜像经常超时失败 | ECS 配置阿里云容器镜像加速器（见下方一次性准备）；自建镜像全部走 ACR，不走 Docker Hub | 运维经验 |
+| 9 | ECS 拉 Docker Hub 超时 | 国内拉 `postgres` / `redis` / `minio` 官方镜像经常超时失败 | 基础镜像（postgres/redis/node）由 CI 中转推到 ACR，ECS 全量镜像走 ACR；镜像加速器作为兜底（`scripts/setup-server.sh`） | 运维经验 |
 | 10 | 基础服务弱口令暴露公网 | base compose 的开发口令不适用于生产 | prod override 强制设置数据库、MinIO、应用 S3、邀请口令；Postgres/Redis 不映射宿主端口，HTTP 服务仅绑定 loopback | `docker-compose.prod.yml` |
 | 11 | 中文字幕 / 压字乱码 | 容器缺 CJK 字体，ffmpeg 烧录字幕为方块 | 镜像已内置 `fonts-noto-cjk`；`SUBTITLE_FONT` 可覆盖 | `workers/image/Dockerfile` |
 | 12 | 无多租户隔离 | tRPC 只验证登录态，资源级授权与租户传播缺失（代码评审结论） | 公网部署定位仅限**可信单团队共享空间**；对外开放前必须补服务端资源授权 | `docs/reviews/2026-10-28-generation-harness-review.md` |
@@ -34,7 +34,8 @@ GitHub Actions（海外 runner，出网无限制）
         │
         ▼
 ECS（docker compose -f docker-compose.yml -f docker-compose.prod.yml）
-  pull 自建镜像 → （首次部署/数据库变更时 --migrate）→ up -d → /health 探活 → 镜像清理
+  磁盘治理 → 回滚锚点 → （--migrate：备份后迁移，失败即中止）
+  → pull → up -d → /health 探活（失败自动回滚）→ 镜像治理 → 每日备份 cron
         │
         ▼
 阿里云 OSS（与 ECS 同 region）
@@ -58,27 +59,21 @@ worker 镜像与服务的对应（三变体同一 Dockerfile，不同 build args
 
 1. 开通「容器镜像服务 - 个人版」（免费），记录 `registry.cn-<地域>.aliyuncs.com` 与命名空间。
 2. 访问凭证：控制台 → 访问凭证 → 设置固定密码（即 ACR_PASSWORD）。
-3. 在命名空间下创建 5 个**私有**仓库：`vimax-api`、`vimax-web`、`vimax-worker`、`vimax-worker-ffmpeg`、`vimax-worker-agents`（或开启「自动创建仓库」）。
+3. 在命名空间下创建 5 个**私有**仓库：`vimax-api`、`vimax-web`、`vimax-worker`、`vimax-worker-ffmpeg`、`vimax-worker-agents`；再为基础镜像中转建 3 个**公开**仓库：`postgres`、`redis`、`node`（或直接开启「自动创建仓库」）。
 
 ### 2. ECS 初始化
 
+一条脚本搞定（幂等，可重复执行）：Docker + Compose、多源镜像加速、容器日志上限（10m×3，防磁盘被日志打爆）、部署目录：
+
 ```bash
-# docker + compose（compose >= 2.24，prod 文件用了 ports: !override）
-curl -fsSL https://get.docker.com | sh
-docker compose version   # 确认 >= 2.24
-
-# Docker Hub 加速器（坑 #9）：ECS 控制台复制个人加速器地址后
-sudo tee /etc/docker/daemon.json <<'EOF'
-{ "registry-mirrors": ["https://<你的加速器地址>"] }
-EOF
-sudo systemctl restart docker
-
-# 部署目录（与 GitHub vars.DEPLOY_PATH 一致）
-mkdir -p /opt/vimax
+# REGISTRY_MIRRORS：ECS 控制台「容器镜像服务 → 镜像加速器」复制个人加速器地址，可配多个空格分隔
+REGISTRY_MIRRORS="https://<加速器地址>" bash scripts/setup-server.sh /opt/vimax
 ```
 
 安全组只放行：`22`（SSH）、`80` / `443`（TLS 反向代理）。反向代理将 Web、API 域名分别转发到 `127.0.0.1:3010`、`127.0.0.1:3005`。
 **不要**放行 3005 / 3010 / 5432 / 6379 / 9000 / 9001；对象存储走 OSS 域名，无需在 ECS 上反代 9000。
+
+反向代理配置：以 `scripts/nginx-vhost.conf.example` 为底，替换 `__WEB_DOMAIN__` / `__API_DOMAIN__` 放入 `/etc/nginx/conf.d/`，`certbot --nginx` 签发证书（自动改写 HTTPS + 跳转）。API 块已含 `/ws` WebSocket Upgrade 头与长超时（Chat 长连接）。
 
 ### 3. 阿里云 OSS
 
@@ -150,9 +145,14 @@ POSTGRES_PASSWORD=<强口令>
 # 手动补一次部署 / 指定版本（服务器上）：
 bash /opt/vimax/vimax-platform/scripts/deploy.sh <commit-sha>
 
-# 回滚：deploy.sh 换旧 tag 即可（镜像都在 ACR）
-bash /opt/vimax/vimax-platform/scripts/deploy.sh <旧commit-sha> 
+# 回滚：部署失败（健康检查不过）时 deploy.sh 已自动回滚；手动回退用：
+bash /opt/vimax/vimax-platform/scripts/rollback.sh
+# 更早的版本仍可显式指定 tag（镜像都在 ACR）：
+bash /opt/vimax/vimax-platform/scripts/deploy.sh <旧commit-sha>
 
+# 数据库备份：migrate 前自动快照（pre-migrate-<sha>）；每日 3:30 cron 全量备份
+# （daily），均落 data/backups/ 并保留最近 30 份，手动补一次：
+bash /opt/vimax/vimax-platform/scripts/backup-db.sh manual
 # 仅迁移 schema：
 cd /opt/vimax/vimax-platform
 docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile migrate run --rm migrate

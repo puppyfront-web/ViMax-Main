@@ -13,6 +13,7 @@ import {
   updateModel,
   deleteModel,
   getDefaultModel,
+  redactModel,
 } from "../../domain/model/model.service.js";
 import { publicProcedure, protectedProcedure, router } from "../trpc.js";
 
@@ -24,7 +25,7 @@ export const modelRouter = router({
     .input(ListModelsInputSchema.optional())
     .query(async ({ input }) => {
       const tenantId = input?.tenantId ?? "default";
-      const items = await getModels(tenantId, input?.type);
+      const items = (await getModels(tenantId, input?.type)).map(redactModel);
       return { items };
     }),
 
@@ -38,7 +39,7 @@ export const modelRouter = router({
       if (!model) {
         throw new TRPCError({ code: "NOT_FOUND", message: `Model ${input.id} not found` });
       }
-      return model;
+      return redactModel(model);
     }),
 
   /**
@@ -47,7 +48,7 @@ export const modelRouter = router({
   getDefault: publicProcedure
     .input(z.object({ type: z.enum(["text", "image", "video", "tts", "embedding"]) }))
     .query(async ({ input }) => {
-      return getDefaultModel("default", input.type);
+      return redactModel(await getDefaultModel("default", input.type));
     }),
 
   /**
@@ -57,7 +58,7 @@ export const modelRouter = router({
     .input(CreateModelInputSchema)
     .mutation(async ({ input }) => {
       try {
-        return await createModel("default", input);
+        return redactModel(await createModel("default", input));
       } catch (err) {
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
@@ -77,7 +78,7 @@ export const modelRouter = router({
       if (!result) {
         throw new TRPCError({ code: "NOT_FOUND", message: `Model ${id} not found` });
       }
-      return result;
+      return redactModel(result);
     }),
 
   /**

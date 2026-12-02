@@ -7,17 +7,22 @@ import {
   diffIds,
   inferAutoEdges,
   isReadyToRun,
+  orderUpstreamInputs,
   pickByHandle,
   readyDirtyChildrenOf,
   readyDirtyNodes,
   normalizeCharacterAssets,
   resolveShotMode,
   resolveUpstreamInputs,
+  resolveVideoSceneSources,
+  sceneOrderOf,
   subtractEdges,
   type CharacterAssetLike,
   type EdgeLike,
   type NodeRuntimeLike,
+  type UpstreamInput,
   type UpstreamNodeLike,
+  type VideoSourceLike,
 } from "./canvas-graph.js";
 
 // ── diffIds ────────────────────────────────────────────────────────
@@ -609,4 +614,100 @@ test("normalizeCharacterAssets collects portraits from multiple characters in or
     ]),
     ["f1", "o2"],
   );
+});
+
+// ── sceneOrderOf ───────────────────────────────────────────────────
+
+test("sceneOrderOf carries a numeric shot index and drops anything else", () => {
+  assert.deepEqual(sceneOrderOf({ shotIdx: 3 }), { shotIdx: 3 });
+  assert.deepEqual(sceneOrderOf({ shotIdx: 0 }), { shotIdx: 0 });
+  assert.deepEqual(sceneOrderOf({ shotBrief: "开场" }), {});
+  assert.deepEqual(sceneOrderOf({ shotIdx: "3" }), {});
+  assert.deepEqual(sceneOrderOf({ shotIdx: Number.NaN }), {});
+  assert.deepEqual(sceneOrderOf(null), {});
+});
+
+// ── orderUpstreamInputs ─────────────────────────────────────────────
+
+const CLIP = (sourceNodeId: string, assetId: string): UpstreamInput => ({
+  assetId,
+  sourceNodeId,
+  sourceHandle: "output",
+  targetHandle: "input",
+  sourceNodeType: "video",
+});
+const sceneOrder = (entries: Array<[string, number | undefined]>) => new Map(entries);
+
+test("orderUpstreamInputs sorts clips by the storyboard index they carry", () => {
+  const clips = [CLIP("v3", "a3"), CLIP("v1", "a1"), CLIP("v2", "a2")];
+  const ordered = orderUpstreamInputs(clips, sceneOrder([["v1", 0], ["v2", 1], ["v3", 2]]));
+  assert.deepEqual(ordered.map((clip) => clip.assetId), ["a1", "a2", "a3"]);
+});
+
+test("orderUpstreamInputs keeps hand-placed clips after numbered ones, in incoming order", () => {
+  const clips = [CLIP("manual-b", "b"), CLIP("v2", "a2"), CLIP("manual-a", "a"), CLIP("v1", "a1")];
+  const ordered = orderUpstreamInputs(clips, sceneOrder([["v1", 0], ["v2", 1]]));
+  assert.deepEqual(ordered.map((clip) => clip.assetId), ["a1", "a2", "b", "a"]);
+});
+
+test("orderUpstreamInputs keeps incoming order when nothing carries an index or indices tie", () => {
+  const clips = [CLIP("x", "x"), CLIP("y", "y"), CLIP("z", "z")];
+  assert.deepEqual(orderUpstreamInputs(clips, sceneOrder([["x", 1], ["y", 1]])), clips);
+});
+
+test("orderUpstreamInputs lets an explicit clip order override the storyboard index", () => {
+  const clips = [CLIP("v1", "a1"), CLIP("v2", "a2"), CLIP("v3", "a3")];
+  const ordered = orderUpstreamInputs(clips, sceneOrder([["v1", 0], ["v2", 1], ["v3", 2]]), ["v3", "v1", "v2"]);
+  assert.deepEqual(ordered.map((clip) => clip.assetId), ["a3", "a1", "a2"]);
+});
+
+test("orderUpstreamInputs puts clips missing from the explicit order last", () => {
+  const clips = [CLIP("v1", "a1"), CLIP("v2", "a2"), CLIP("v3", "a3")];
+  const ordered = orderUpstreamInputs(clips, sceneOrder([["v1", 0], ["v2", 1], ["v3", 2]]), ["v3"]);
+  assert.deepEqual(ordered.map((clip) => clip.assetId), ["a3", "a1", "a2"]);
+});
+
+test("orderUpstreamInputs never mutates its input", () => {
+  const clips = [CLIP("v2", "a2"), CLIP("v1", "a1")];
+  orderUpstreamInputs(clips, sceneOrder([["v1", 0], ["v2", 1]]));
+  assert.deepEqual(clips.map((clip) => clip.assetId), ["a2", "a1"]);
+});
+
+// ── resolveVideoSceneSources ────────────────────────────────────────
+
+const SOURCE = (id: string, type: string, data: unknown, outputAssetId: string | null = null): VideoSourceLike => ({
+  id,
+  type,
+  data,
+  outputAssetId,
+});
+
+test("resolveVideoSceneSources reads the shot copy even when a reference image is wired in", () => {
+  // 文案驱动：参考图被接成首帧，镜头文案仍必须进入提示词，否则同时长的镜头共用一个缓存键
+  const scene = resolveVideoSceneSources([
+    SOURCE("shot-1", "shot", { ffDesc: "产品特写，水珠沿瓶身滑落" }),
+    SOURCE("ref", "image", { referenceAssetIds: ["asset-ref"] }, "asset-ref"),
+  ]);
+  assert.equal(scene.shotDesc, "产品特写，水珠沿瓶身滑落");
+  assert.equal(scene.referenceAssetId, "asset-ref");
+});
+
+test("resolveVideoSceneSources returns an empty copy when no shot is wired", () => {
+  const scene = resolveVideoSceneSources([SOURCE("img", "image", { prompt: "首帧" }, "asset-1")]);
+  assert.deepEqual(scene, { shotDesc: "", referenceAssetId: "asset-1" });
+});
+
+test("resolveVideoSceneSources takes the first shot's copy and skips images without output", () => {
+  const scene = resolveVideoSceneSources([
+    SOURCE("shot-1", "shot", { ffDesc: "第一个镜头" }),
+    SOURCE("shot-2", "shot", { ffDesc: "第二个镜头" }),
+    SOURCE("pending", "image", { prompt: "还没生成" }, null),
+    SOURCE("done", "image", { prompt: "参考" }, "asset-done"),
+  ]);
+  assert.deepEqual(scene, { shotDesc: "第一个镜头", referenceAssetId: "asset-done" });
+});
+
+test("resolveVideoSceneSources ignores a non-string shot copy", () => {
+  const scene = resolveVideoSceneSources([SOURCE("shot", "shot", { ffDesc: 42 })]);
+  assert.equal(scene.shotDesc, "");
 });

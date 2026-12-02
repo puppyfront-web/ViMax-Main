@@ -18,6 +18,8 @@ export interface SpawnedStoryboardNode {
     cameraIdx: number;
     audioDesc: string;
     status: "idle";
+    /** Position in the script — the only persisted record of scene order. */
+    shotIdx: number;
   };
 }
 
@@ -50,6 +52,7 @@ export function buildStoryboardSpawnGraph(
         cameraIdx: cell.cameraIdx,
         audioDesc: cell.audioDesc ?? "",
         status: "idle",
+        shotIdx: index,
       },
     });
     edges.push({

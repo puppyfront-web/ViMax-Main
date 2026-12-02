@@ -1,5 +1,5 @@
 import { IMAGE_MODELS, VIDEO_MODELS } from "@vimax/contracts";
-import { getModels, getDefaultModel } from "../domain/model/model.service.js";
+import { getModels, redactModel } from "../domain/model/model.service.js";
 import { canvasRouter } from "./routers/canvas.js";
 import { chatRouter } from "./routers/chat.js";
 import { assetRouter, imageRouter } from "./routers/image.js";
@@ -102,7 +102,7 @@ export const appRouter = router({
     }),
     listTextModels: publicProcedure.query(async () => {
       try {
-        const items = await getModels("default", "text");
+        const items = (await getModels("default", "text")).map(redactModel);
         return { items };
       } catch {
         return { items: [] };

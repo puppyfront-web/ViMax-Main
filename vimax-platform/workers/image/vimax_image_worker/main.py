@@ -40,6 +40,9 @@ def main() -> None:
         decode_responses=True,
         socket_timeout=10,
         socket_connect_timeout=5,
+        # 长任务执行期间空闲连接可能被断开：发命令前主动 PING 探活，让死连接
+        # 被发现并重建，而不是在终态上报时才炸。
+        health_check_interval=30,
     )
 
     logger.info("ViMax image worker started, queue=%s", IMAGE_QUEUE_NAME)
@@ -67,6 +70,7 @@ def main() -> None:
                 decode_responses=True,
                 socket_timeout=10,
                 socket_connect_timeout=5,
+                health_check_interval=30,
             )
             continue
         if raw is None:
@@ -78,7 +82,15 @@ def main() -> None:
         except Exception:
             logger.exception("Failed to process job")
         finally:
-            acknowledge(client, IMAGE_QUEUE_REDIS_KEY, raw)
+            try:
+                acknowledge(client, IMAGE_QUEUE_REDIS_KEY, raw)
+            except redis.RedisError:
+                # 断线时不能让 worker 崩溃：任务留在 processing 列表，由下次
+                # 启动的 recover_inflight 回队。
+                logger.warning(
+                    "acknowledge failed; job stays in processing for startup recovery",
+                    exc_info=True,
+                )
 
 
 if __name__ == "__main__":

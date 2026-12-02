@@ -34,3 +34,9 @@ test("buildStoryboardSpawnGraph wires script to each storyboard cell", () => {
     assert.ok(nodes.some((node) => node.id === edge.targetNodeId));
   }
 });
+
+test("buildStoryboardSpawnGraph numbers cells in script order", () => {
+  // 分镜格是一次性整批插入的，时间戳相同；剧本顺序只能靠这个序号保存下来
+  const { nodes } = buildStoryboardSpawnGraph("script-1", cells);
+  assert.deepEqual(nodes.map((node) => node.data.shotIdx), [0, 1, 2]);
+});

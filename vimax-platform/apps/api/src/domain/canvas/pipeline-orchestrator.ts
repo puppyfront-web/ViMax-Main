@@ -8,7 +8,8 @@ import { canvasEdges, canvasNodes, canvases, jobs } from "../../infrastructure/d
 import { broadcastToRoom } from "../../realtime/connection-manager.js";
 import { broadcastNodeStatus } from "./node-status.js";
 import { setNodeStatus } from "./canvas.service.js";
-import { collectDownstreamNodeIds, collectScriptChainNodeIds, inferAutoEdges, subtractEdges } from "./canvas-graph.js";
+import { recordRunFinished, recordRunStage, recordRunStarted } from "./pipeline-run.store.js";
+import { collectDownstreamNodeIds, collectScriptChainNodeIds, inferAutoEdges, orderUpstreamInputs, sceneOrderOf, subtractEdges } from "./canvas-graph.js";
 import {
   runNode,
   runScript2Storyboard,
@@ -147,6 +148,9 @@ function emit(
   msg: Record<string, unknown>,
 ): void {
   broadcastToRoom(canvasId, msg as never);
+  if (msg.type === "pipeline.stage_start") {
+    void recordRunStage(runId, msg.stage as string);
+  }
 }
 
 async function loadNodes(canvasId: string) {
@@ -224,6 +228,7 @@ async function ensureProductionChain(canvasId: string, scriptNodeId: string, tar
             modelId: imageModelId ?? (config.defaultImageModelId() || "doubao-seedream-4-0"),
             size: "1024x1024",
             status: "idle",
+            ...sceneOrderOf(shot.data),
           },
           status: "idle",
         });
@@ -264,6 +269,7 @@ async function ensureProductionChain(canvasId: string, scriptNodeId: string, tar
             modelId: videoModelId ?? (config.defaultVideoModelId() || "doubao-seedance-1-0-lite"),
             negativePrompt: DEFAULT_NEGATIVE_PROMPT,
             status: "idle",
+            ...sceneOrderOf(shot.data),
           },
           status: "idle",
         });
@@ -309,6 +315,7 @@ async function ensureProductionChain(canvasId: string, scriptNodeId: string, tar
             modelId: videoModelId ?? (config.defaultVideoModelId() || "doubao-seedance-1-0-lite"),
             negativePrompt: DEFAULT_NEGATIVE_PROMPT,
             status: "idle",
+            ...sceneOrderOf(image.data),
           },
           status: "idle",
         });
@@ -354,8 +361,16 @@ async function ensureProductionChain(canvasId: string, scriptNodeId: string, tar
 
   const videos = scopedNodes.filter((n) => n.type === "video");
   if (targetDurationSec !== undefined) {
-    const durations = allocateClipDurations(targetDurationSec, videos.length);
-    for (const [index, video] of videos.entries()) {
+    // 余下的秒数分给剧本里靠前的片段，而不是数据库碰巧先返回的那些
+    const sceneOrder = new Map(
+      videos.map((video) => [video.id, sceneOrderOf(video.data).shotIdx] as const),
+    );
+    const ordered = orderUpstreamInputs(
+      videos.map((video) => ({ sourceNodeId: video.id, video })),
+      sceneOrder,
+    ).map((entry) => entry.video);
+    const durations = allocateClipDurations(targetDurationSec, ordered.length);
+    for (const [index, video] of ordered.entries()) {
       const data = video.data as Record<string, unknown>;
       await db.update(canvasNodes)
         .set({ data: { ...data, durationSec: durations[index] } })
@@ -605,6 +620,8 @@ export async function runAutoPipelineAsync(
     const db = getDb();
     const { canvas_id: canvasId } = input;
 
+    await recordRunStarted(runId, canvasId);
+
     let scriptNodeId = input.script_node_id;
     if (!scriptNodeId) {
       const scripts = await db
@@ -765,10 +782,13 @@ export async function runAutoPipelineAsync(
       skipped,
       message: buildPipelineSummaryMessage({ succeeded, failed, skipped }),
     };
+    const status = failed > 0 ? "failed" : "done";
+    await recordRunFinished(runId, status, summary);
     emit(canvasId, runId, {
       type: "pipeline.finished",
       runId,
       canvasId,
+      status,
       summary,
     });
     return { run_id: runId, succeeded, failed, skipped, errors };
@@ -776,20 +796,22 @@ export async function runAutoPipelineAsync(
     // 无论取消还是中途崩溃，都必须给客户端发结束事件——否则前端管线
     // 状态永远停在"running"，按钮转圈到天荒地老。
     const cancelled = err instanceof Error && err.message === "pipeline.cancelled";
-    const message = cancelled
-      ? buildPipelineSummaryMessage({ succeeded, failed, skipped, cancelled: true })
-      : `出片中断：${err instanceof Error ? err.message : "未知错误"}`;
+    const summary = {
+      succeeded,
+      failed,
+      skipped,
+      message: cancelled
+        ? buildPipelineSummaryMessage({ succeeded, failed, skipped, cancelled: true })
+        : `出片中断：${err instanceof Error ? err.message : "未知错误"}`,
+    };
+    const status = cancelled ? "cancelled" : "failed";
+    await recordRunFinished(runId, status, summary);
     emit(input.canvas_id, runId, {
       type: "pipeline.finished",
       runId,
       canvasId: input.canvas_id,
-      summary: {
-        succeeded,
-        failed,
-        skipped,
-        cancelled,
-        message,
-      },
+      status,
+      summary,
     });
     throw err;
   } finally {

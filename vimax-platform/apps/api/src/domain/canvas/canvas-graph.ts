@@ -435,3 +435,69 @@ export function normalizeCharacterAssets(
   }
   return result;
 }
+
+// ── Scene order ────────────────────────────────────────────────────
+//
+// Storyboard cells are inserted in one statement, so timestamps cannot order
+// them. Each cell stores its position in the script (`shotIdx`) and every node
+// the pipeline derives from it carries the same number — that is what puts a
+// concat's clips in script order.
+
+/** The storyboard position carried in node data, when there is one. */
+export function sceneOrderOf(data: unknown): { shotIdx?: number } {
+  const shotIdx = (data as { shotIdx?: unknown } | null)?.shotIdx;
+  return typeof shotIdx === "number" && Number.isFinite(shotIdx) ? { shotIdx } : {};
+}
+
+/**
+ * Orders a node's incoming connections. A non-empty `preferredOrder` of source
+ * node ids wins (a concat's `clipOrder`); otherwise sources are sorted by the
+ * storyboard position they carry. Sources without a position keep their
+ * incoming order after the positioned ones, and ties keep incoming order.
+ */
+export function orderUpstreamInputs<T extends { sourceNodeId: string }>(
+  inputs: readonly T[],
+  sceneOrderByNodeId: ReadonlyMap<string, number | undefined>,
+  preferredOrder: readonly string[] = [],
+): T[] {
+  const preferredRank = new Map(preferredOrder.map((id, index) => [id, index] as const));
+  const rankOf = (sourceNodeId: string): number => {
+    if (preferredOrder.length > 0) return preferredRank.get(sourceNodeId) ?? Number.MAX_SAFE_INTEGER;
+    return sceneOrderByNodeId.get(sourceNodeId) ?? Number.MAX_SAFE_INTEGER;
+  };
+  return inputs
+    .map((input, index) => ({ input, index }))
+    .sort((a, b) => rankOf(a.input.sourceNodeId) - rankOf(b.input.sourceNodeId) || a.index - b.index)
+    .map((entry) => entry.input);
+}
+
+// ── Copy-driven video inputs ───────────────────────────────────────
+
+/** A node wired directly into a video node. */
+export interface VideoSourceLike {
+  id: string;
+  type: string;
+  outputAssetId: string | null;
+  data: unknown;
+}
+
+/**
+ * The shot copy driving a video and the uploaded reference image standing in
+ * for its first frame. The copy is read even when a first frame is wired in:
+ * copy-driven graphs connect that reference image as the first frame, and
+ * gating the lookup on having no frame silenced every shot's copy — shots of
+ * equal length then shared one prompt, one cache key and one clip.
+ */
+export function resolveVideoSceneSources(
+  sources: readonly VideoSourceLike[],
+): { shotDesc: string; referenceAssetId: string | null } {
+  const ffDesc = (sources.find((source) => source.type === "shot")?.data as { ffDesc?: unknown } | null)
+    ?.ffDesc;
+  const reference = sources.find(
+    (source) => source.type === "image" && source.outputAssetId !== null,
+  );
+  return {
+    shotDesc: typeof ffDesc === "string" ? ffDesc : "",
+    referenceAssetId: reference?.outputAssetId ?? null,
+  };
+}

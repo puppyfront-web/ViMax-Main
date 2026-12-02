@@ -70,6 +70,7 @@ import {
 } from "../../domain/canvas/workflow-templates.js";
 import { inferAutoEdges, subtractEdges } from "../../domain/canvas/canvas-graph.js";
 import { startAutoPipeline } from "../../domain/canvas/pipeline-orchestrator.js";
+import { latestPipelineRun } from "../../domain/canvas/pipeline-run.store.js";
 import { getDb } from "../../infrastructure/db/client.js";
 import { assets, canvasEdges, canvasNodes, jobs } from "../../infrastructure/db/schema.js";
 import { createPresignedDownloadUrl } from "../../infrastructure/storage/s3.js";
@@ -83,6 +84,7 @@ function mapError(err: unknown): never {
     "canvas.node_type_not_runnable": "BAD_REQUEST",
     "canvas.video_needs_upstream_frames": "BAD_REQUEST",
     "canvas.concat_needs_upstream_videos": "BAD_REQUEST",
+    "canvas.concat_upstream_incomplete": "BAD_REQUEST",
     "canvas.character_needs_front_view": "BAD_REQUEST",
     "canvas.script_empty": "BAD_REQUEST",
     "canvas.storyboard_cell_empty": "BAD_REQUEST",
@@ -415,6 +417,27 @@ export const canvasRouter = router({
       } catch (err) {
         mapError(err);
       }
+    }),
+
+  // ── 最近一次出片运行（刷新或断线重连后恢复进度条与「停止」按钮）──
+
+  getPipelineRun: protectedProcedure
+    .input(CanvasSnapshotInputSchema)
+    .query(async ({ input }) => {
+      const run = await latestPipelineRun(input.canvas_id);
+      if (!run) {
+        return null;
+      }
+      return {
+        run_id: run.id,
+        status: run.status,
+        stage: run.stage,
+        succeeded: run.succeeded,
+        failed: run.failed,
+        skipped: run.skipped,
+        message: run.message,
+        started_at: run.startedAt.toISOString(),
+      };
     }),
 
   // ── ViMax agent bridges (全量 Agent 接入) ────────────────────────

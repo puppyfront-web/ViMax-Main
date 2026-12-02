@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from vimax_image_worker.asset_downloader import download_objects
 from vimax_image_worker.asset_uploader import upload_file
 from vimax_image_worker.reporter import JobReporter
-from vimax_image_worker.worker_retry import retry_backoff_seconds, should_retry
+from vimax_image_worker.worker_retry import retry_backoff_seconds, run_with_deadline, should_retry
 
 logger = logging.getLogger(__name__)
 
@@ -203,4 +203,7 @@ async def _run_video(payload: VideoJobPayload, redis_client) -> None:
 
 def handle_video_job(raw: dict[str, Any], redis_client) -> None:
     payload = VideoJobPayload.model_validate(raw)
-    asyncio.run(_run_video(payload, redis_client))
+    run_with_deadline(
+        _run_video(payload, redis_client),
+        JobReporter(redis_client, payload.callback.event_channel, payload.job_id),
+    )

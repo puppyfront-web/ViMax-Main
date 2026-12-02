@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from vimax_image_worker.audio_handler import handle_audio_job
 from vimax_image_worker.reporter import JobReporter
 from vimax_image_worker.reliable_queue import acknowledge, claim, recover_inflight
+from vimax_image_worker.worker_retry import run_with_deadline
 
 QUEUE_KEY = "vimax:queue:q.audio.std"
 
@@ -44,6 +45,9 @@ def main() -> None:
         decode_responses=True,
         socket_timeout=10,
         socket_connect_timeout=5,
+        # 长任务执行期间空闲连接可能被断开：发命令前主动 PING 探活，让死连接
+        # 被发现并重建，而不是在终态上报时才炸。
+        health_check_interval=30,
     )
 
     logger.info("ViMax audio worker started, queue=%s", QUEUE_KEY)
@@ -69,6 +73,7 @@ def main() -> None:
                 decode_responses=True,
                 socket_timeout=10,
                 socket_connect_timeout=5,
+                health_check_interval=30,
             )
             continue
         if raw is None:
@@ -77,13 +82,19 @@ def main() -> None:
         try:
             payload = json.loads(raw)
             reporter = JobReporter(client, payload["callback"]["event_channel"], payload["job_id"])
-            import asyncio
-
-            asyncio.run(handle_audio_job(payload, reporter))
+            run_with_deadline(handle_audio_job(payload, reporter), reporter)
         except Exception:
             logger.exception("Failed to process audio job")
         finally:
-            acknowledge(client, QUEUE_KEY, raw)
+            try:
+                acknowledge(client, QUEUE_KEY, raw)
+            except redis.RedisError:
+                # 断线时不能让 worker 崩溃：任务留在 processing 列表，由下次
+                # 启动的 recover_inflight 回队。
+                logger.warning(
+                    "acknowledge failed; job stays in processing for startup recovery",
+                    exc_info=True,
+                )
 
 
 if __name__ == "__main__":

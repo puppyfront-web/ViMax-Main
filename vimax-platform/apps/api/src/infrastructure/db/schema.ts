@@ -183,6 +183,41 @@ export const canvasEdges = pgTable(
   }),
 );
 
+// ── Pipeline runs (一键出片的运行记录) ──────────────────────────────
+// 运行只活在 API 进程内存里：重启后据此把中断的运行标记为 interrupted，
+// 前端加载画布时据此恢复进度条与「停止」按钮。
+
+export const pipelineRunStatusEnum = pgEnum("pipeline_run_status", [
+  "running",
+  "done",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+
+export type PipelineRunStatus = (typeof pipelineRunStatusEnum.enumValues)[number];
+
+export const pipelineRuns = pgTable(
+  "pipeline_runs",
+  {
+    id: uuid("id").primaryKey(), // run id
+    canvasId: uuid("canvas_id")
+      .notNull()
+      .references(() => canvases.id, { onDelete: "cascade" }),
+    status: pipelineRunStatusEnum("status").notNull().default("running"),
+    stage: text("stage"),
+    succeeded: integer("succeeded").notNull().default(0),
+    failed: integer("failed").notNull().default(0),
+    skipped: integer("skipped").notNull().default(0),
+    message: text("message"),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp("finished_at", { withTimezone: true }),
+  },
+  (table) => ({
+    canvasStartedIdx: index("pipeline_runs_canvas_started_idx").on(table.canvasId, table.startedAt),
+  }),
+);
+
 // ── TypeScript types ───────────────────────────────────────────────
 
 export type Asset = typeof assets.$inferSelect;
@@ -197,6 +232,8 @@ export type CanvasNode = typeof canvasNodes.$inferSelect;
 export type NewCanvasNode = typeof canvasNodes.$inferInsert;
 export type CanvasEdge = typeof canvasEdges.$inferSelect;
 export type NewCanvasEdge = typeof canvasEdges.$inferInsert;
+
+export type PipelineRun = typeof pipelineRuns.$inferSelect;
 
 // ── Character Library (跨画布角色管理) ──────────────────────────────
 

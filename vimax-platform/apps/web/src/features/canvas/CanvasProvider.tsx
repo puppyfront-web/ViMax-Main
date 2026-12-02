@@ -191,7 +191,22 @@ export function CanvasProvider({
     },
     [setNodes, setEdges, save, nodes, edges, refetch, canvasId],
   );
-  useCanvasWebSocket({ canvasId, onMessage: handleWsMessage });
+  const { status: wsStatus } = useCanvasWebSocket({ canvasId, onMessage: handleWsMessage });
+  const utils = trpc.useUtils();
+  // 断线期间广播的节点状态与管线事件不会补发：重连后按服务端状态对齐。
+  // 只在状态真正变为 connected 时对齐一次；refetch 引用随查询状态翻转，
+  // 放进依赖数组会形成无限刷新循环，经 ref 调用。
+  const wsWasConnected = useRef(false);
+  const refetchRef = useRef(refetch);
+  refetchRef.current = refetch;
+  useEffect(() => {
+    if (wsStatus !== "connected") return;
+    const reconnected = wsWasConnected.current;
+    wsWasConnected.current = true;
+    if (!reconnected) return;
+    refetchRef.current();
+    void utils.canvas.getPipelineRun.invalidate({ canvas_id: canvasId });
+  }, [wsStatus, utils, canvasId]);
 
   const { snapshot, undo, redo, canUndo, canRedo } = useUndoRedo();
   const [rightPanelTab, setRightPanelTab] = useState<"inspector" | "chat">(

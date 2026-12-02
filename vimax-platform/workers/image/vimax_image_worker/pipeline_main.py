@@ -2,7 +2,6 @@
 import json
 import os
 import sys
-import asyncio
 import logging
 from pathlib import Path
 
@@ -12,6 +11,7 @@ from dotenv import load_dotenv
 from vimax_image_worker.reporter import JobReporter
 from vimax_image_worker.pipeline_handler import handle_pipeline_job
 from vimax_image_worker.reliable_queue import acknowledge, claim, recover_inflight
+from vimax_image_worker.worker_retry import run_with_deadline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("pipeline-worker")
@@ -37,7 +37,10 @@ def main():
     # matching command timeout races it, so keep the socket deadline wider
     # than the BRPOP timeout (same shape as main.py's image worker loop).
     def connect() -> redis.Redis:
-        return redis.Redis.from_url(REDIS_URL, socket_timeout=10, socket_connect_timeout=5)
+        # health_check_interval：长任务期间空闲连接可能被断开，命令前探活重建。
+        return redis.Redis.from_url(
+            REDIS_URL, socket_timeout=10, socket_connect_timeout=5, health_check_interval=30
+        )
 
     r = connect()
     recover_inflight(r, QUEUE_KEY)
@@ -60,11 +63,19 @@ def main():
             job_type = payload.get("job_type", "unknown")
             log.info("Received %s job: %s", job_type, job_id)
             reporter = JobReporter(r, payload["callback"]["event_channel"], job_id)
-            asyncio.run(handle_pipeline_job(payload, reporter))
+            run_with_deadline(handle_pipeline_job(payload, reporter), reporter)
         except Exception:
             log.exception("Failed to process pipeline queue item")
         finally:
-            acknowledge(r, QUEUE_KEY, raw)
+            try:
+                acknowledge(r, QUEUE_KEY, raw)
+            except redis.exceptions.RedisError:
+                # 断线时不能让 worker 崩溃：任务留在 processing 列表，由下次
+                # 启动的 recover_inflight 回队。
+                log.warning(
+                    "acknowledge failed; job stays in processing for startup recovery",
+                    exc_info=True,
+                )
 
 
 if __name__ == "__main__":
